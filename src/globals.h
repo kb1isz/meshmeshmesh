@@ -202,19 +202,16 @@ void updateTransportInBuffer(ChatBuffer &buffer, uint32_t messageId, bool useBle
 void updateMessageTransport(uint32_t messageId, bool useBle);
 
 bool isDuplicate(uint32_t source, uint32_t messageId);
-void handleIncoming(const Packet &packet);
+void handleIncoming(const Packet &packet, uint32_t age = 0);
 void sendRouteRequest(uint32_t target);
-void sendHello();
+void resetHelloSchedule();
+size_t encodeHello(bool authoritative, uint8_t *out);
 void queueBleHelloBroadcast(bool authoritativeSync);
 void queueBleHelloTo(uint32_t target, bool authoritativeSync);
 bool sendHelloImmediate(bool trackSlot = true, bool authoritativeSync = false);
 void queueRelay(const Packet &packet);
 void forwardUnicast(const Packet &packet);
-void cancelGroupAck(uint32_t dataSource, uint32_t messageId);
-void noteGroupAckHeard(uint32_t dataSource, uint32_t messageId);
-bool hasHeardGroupAck(uint32_t dataSource, uint32_t messageId);
-void scheduleGroupAck(const Packet &packet);
-void sendGroupAck(uint32_t dataSource, uint32_t messageId);
+void scheduleGroupAck(const Packet &packet, bool complete = false);
 
 bool enqueuePendingMessage(const PendingMessage &msg);
 bool dequeuePendingMessage(PendingMessage &msg);
@@ -224,20 +221,17 @@ void noteTx(uint8_t type);
 void noteRx(uint8_t type);
 bool transmitPacket(uint8_t type, uint32_t destination, uint32_t messageId, uint8_t ttl, uint32_t nextHop, const String &body);
 bool transmitPacketFrom(uint8_t type, uint32_t source, uint32_t destination, uint32_t messageId, uint8_t ttl, uint32_t nextHop, const String &body);
-void sendAck(const Packet &packet);
-void queueOutgoing(String body);
+void sendAck(const Packet &packet, bool complete = false);
+bool queueOutgoing(String body, bool forceFragment = false, bool emergency = false, bool storeOnly = false);
 void scheduleLoRaBackoff(uint32_t minMs, uint32_t maxMs);
 bool startLoRaJob(const LoRaTxJob &job);
 
 void configureBleAdvertisement();
-void restartBleAdvertisement();
-bool sendBlePacketToBlocking(uint32_t nodeId, const uint8_t *encoded, size_t len);
-bool enqueueBlePacket(uint32_t target, const uint8_t *encoded, size_t len, uint8_t type);
-bool dequeueBlePacket(BleTxJob &job);
+bool enqueueBlePacket(uint32_t target, const uint8_t *encoded, size_t len, uint8_t type, bool fallback = false);
 bool hasBleTargets();
+bool awaitingBleTransport(uint32_t id, uint8_t type);
 bool findBleNode(uint32_t nodeId, BleNode &out);
 void updateBleNode(uint32_t nodeId, const String &name, int rssi, const String &address, uint8_t addressType);
-bool processBleTxJob(const BleTxJob &job);
 
 void servicePending();
 void serviceRelay();
@@ -246,12 +240,10 @@ void serviceRadio();
 void serviceLoRaTransmit();
 void serviceBleTransmit();
 void serviceBlePacket();
-void serviceBleLinks();
 void serviceBleLocation();
 void serviceGroupAcks();
 void serviceInput();
 void serviceTouch();
-void serviceStoreForward();    // Store-and-forward retry service
 
 void loadRadioSettings();
 void saveRadioSettings();
@@ -274,30 +266,21 @@ void setKeyboardDefaultBrightness(uint8_t value);
 void handleInputChar(char key, bool commandsOnly = false, String *lineOverride = nullptr);
 
 // Frequency hopping
-void buildHopChannels();
-void hoppingBootSync();
+bool buildHopChannels();
 void serviceHopping();
-bool retuneToFrequency(float freq);
-int32_t hopNetworkTime();
-uint8_t hopNetworkSlot(int32_t networkTime);
-uint32_t hopSlotRemainingMs(int32_t networkTime);
-void applyHopSync(uint8_t remoteSlot, int32_t remoteNetworkTime);
+bool radioOnNetwork();
+uint32_t hopNetworkTime();
+uint8_t hopNetworkSlot(uint32_t networkTime);
+bool applyHopSync(uint8_t slot, uint32_t nt, uint16_t fingerprint, uint32_t age);
 
-// Message fragmentation
-bool sendFragmented(const String &body, uint32_t destination, uint32_t conversation);
-void handleFragment(const Packet &packet);
+// Logical messages own their entire envelope until the final receipt.
+enum class Receipt { Rejected, Part, Complete };
+Receipt handleFragment(const Packet &packet);
+String currentWireBody(const PendingMessage &message);
 void serviceFragments();
-
-// Emergency messages
-void sendEmergency(const String &message);
-void handleEmergencyAck(const Packet &packet);
-
-// Store-and-forward
-void storeMessage(const StoredMessage &msg);
 void retryStoredMessages();
-void promotePendingToStored();
+void finishStoredMessage(bool delivered);
 void triggerStoredMessageRetry(uint32_t nodeId);
-void persistStoredMessages();
 void loadStoredMessages();
 
 // Persistent chat history
@@ -340,10 +323,6 @@ extern Preferences preferences;
 extern NimBLEScan *bleScan;
 extern NimBLEServer *bleServer;
 extern NimBLECharacteristic *blePacketCharacteristic;
-extern BleLink bleLinks[BLE_LINK_POOL_SIZE];
-extern uint32_t lastBleLinkServiceAt;
-extern uint8_t bleLinkCount;
-
 extern RadioSettings radioSettings;
 extern RadioSettings draftSettings;
 extern SettingsTab settingsTab;
@@ -404,17 +383,9 @@ extern bool loraBackoffActive;
 extern bool touchReady;
 extern bool bleReady;
 extern bool touchWasPressed;
-extern bool blePacketPending;
 extern bool bleScanInProgress;
 extern bool bleTxBusy;
-extern uint8_t blePacketBuffer[MAX_PACKET_LEN];
-extern size_t blePacketLength;
-extern char blePacketPeerAddress[18];
-extern uint8_t blePacketPeerAddressType;
-extern bool blePacketHasPeer;
-extern portMUX_TYPE blePacketMux;
 extern portMUX_TYPE loraQueueMux;
-extern portMUX_TYPE bleQueueMux;
 extern uint32_t lastTouchAt;
 extern float batteryVoltage;
 extern uint8_t batteryPercent;
@@ -429,7 +400,7 @@ extern float *hopChannels;        // dynamically allocated from bandwidth
 extern uint8_t hopCount;          // number of hop channels
 extern uint8_t hopSlot;
 extern bool hoppingSynced;
-extern int32_t hopEpochOffset;
+extern uint32_t hopEpochOffset;
 extern uint32_t lastHopSyncAt;
 extern uint32_t hopIntervalMs;    // ms per hop (computed from LoRa airtime)
 extern uint8_t hopLastTxSlot;     // slot of last TX (for one-TX-per-slot gate)
@@ -453,11 +424,6 @@ String bytesToHex(const uint8_t *data, size_t len);
 bool hexToBytes(const String &hex, uint8_t *out, size_t maxLen, size_t &outLen);
 bool parseNodeId(const String &text, uint32_t &nodeId);
 uint32_t firstDirectNode();
-bool decodeBleBeaconData(const std::string &data, uint32_t &nodeId, String &name,
-                         bool &hasSync, bool &authoritativeSync,
-                         uint8_t &syncSlot, int32_t &syncNetworkTime,
-                         bool &syncCompatible);
-
 // New feature globals
 extern FragmentAssembly fragmentAssemblies[4];
 extern StoredMessage storedMessages[STORE_FORWARD_MAX_MESSAGES];
@@ -466,5 +432,4 @@ extern PositionData lastPosition;
 extern NodeRole nodeRole;
 extern uint32_t lastPositionBeaconAt;
 extern uint32_t lastContactDiscoveryAt;
-extern uint32_t lastFragServiceAt;
 extern uint32_t lastHistorySaveAt;

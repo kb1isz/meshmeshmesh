@@ -121,23 +121,14 @@ void drawChatRows() {
   for (int8_t mi = static_cast<int8_t>(buffer.count) - 1; mi >= 0 && y >= CHAT_TOP; --mi) {
     const ChatEntry &entry = buffer.entries[mi];
     const bool isMe = entry.text.startsWith("me ");
-    String remaining = entry.text;
 
-    // Collect all wrapped lines for this message so we can render them
-    // bottom-up (last line at the bottom, first line above it).
-    String lines[10];  // max 10 lines per message (480 chars, plenty of room)
-    uint8_t lineCount = 0;
-    while (remaining.length() > 0 && lineCount < 10) {
-      lines[lineCount] = remaining.substring(0, MAX_LINE_CHARS);
-      const size_t taken = min(static_cast<size_t>(remaining.length()),
-                               static_cast<size_t>(MAX_LINE_CHARS));
-      remaining = remaining.substring(taken);
-      lineCount++;
-    }
-
-    // Render this message's lines bottom-up into the chat area.
-    for (int8_t li = static_cast<int8_t>(lineCount) - 1; li >= 0 && y >= CHAT_TOP; --li) {
-      const String &line = lines[li];
+    // Slice directly from the end. Long messages can exceed ten lines and
+    // the delivery indicator belongs at the visible bottom of the bubble.
+    size_t end = entry.text.length();
+    while (end && y >= CHAT_TOP) {
+      const size_t start = ((end - 1) / MAX_LINE_CHARS) * MAX_LINE_CHARS;
+      const String line = entry.text.substring(start, end);
+      end = start;
 
       if (isMe) {
         const int16_t textW = line.length() * 6;
@@ -174,13 +165,13 @@ void drawBottom() {
   gfx.setCursor(10, INPUT_TOP + 6);
   gfx.print("> ");
   // Show the message text, leaving room for the counter on the right.
-  const String visibleInput = inputLine.substring(0, 36);
+  const String visibleInput = inputLine.substring(inputLine.length() > 36 ? inputLine.length() - 36 : 0);
   gfx.print(visibleInput);
 
-  // Character count in the input field's right margin (e.g. "13/43").
+  // Character count in the input field's right margin (e.g. "13/600").
   gfx.setTextColor(C_MUTED, C_INPUT_BG);
   gfx.setCursor(UI_WIDTH - 50, INPUT_TOP + 6);
-  gfx.printf("%d/%d", static_cast<int>(inputLine.length()), MAX_CHAT_TEXT_LEN);
+  gfx.printf("%d/%d", static_cast<int>(inputLine.length()), MAX_LONG_CHAT_TEXT_LEN);
 
   // Status bar at the very bottom
   gfx.fillRect(0, STATUS_TOP, UI_WIDTH, UI_HEIGHT - STATUS_TOP, C_HEADER_BG);
@@ -198,7 +189,7 @@ void drawBottom() {
   // Current frequency next to battery
   float currentFreq = radioSettings.frequency;
 #if ENABLE_FREQ_HOPPING
-  if (hoppingSynced) currentFreq = hopChannels[hopSlot];
+  if (hopChannels && hopSlot < hopCount) currentFreq = hopChannels[hopSlot];
 #endif
   gfx.setTextColor(C_MUTED, C_HEADER_BG);
   gfx.setCursor(UI_WIDTH - 104, STATUS_TOP + 2);
@@ -283,7 +274,7 @@ void drawMeshScreen() {
   gfx.setCursor(8, y);
   gfx.print("Freq ");
   gfx.setTextColor(C_ACCENT, C_BG);
-  gfx.print(String(hopChannels[hopSlot], 1));
+  gfx.print(hopChannels && hopSlot < hopCount ? String(hopChannels[hopSlot], 1) : String("--"));
   gfx.print(" MHz");
   gfx.setTextColor(C_WHITE, C_BG);
   gfx.setCursor(128, y);

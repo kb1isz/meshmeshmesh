@@ -194,16 +194,11 @@ constexpr uint8_t PACKET_TYPE_POSITION = 8;    // GPS/position beacon
 constexpr uint8_t PACKET_TYPE_CONTACT_QUERY = 9;   // Contact directory query
 constexpr uint8_t PACKET_TYPE_CONTACT_REPLY = 10;  // Contact directory reply
 
-// Maximum body length in bytes (before hex-encoding for encrypted payloads).
+// Wire lengths count encoded bytes. The input ceiling is independent of fit.
 constexpr uint8_t MAX_BODY_LEN = 152;
-
-// Maximum user-facing chat text length that fits in one encrypted packet.
-// Increased from 43 to 75 thanks to smaz compression (~43% gain on chat text).
-constexpr uint8_t MAX_CHAT_TEXT_LEN = 75;
-
-// Maximum user-facing long message length when fragmentation is enabled.
-// Increased from 340 to 600 thanks to smaz compression across 8 fragments.
 constexpr uint16_t MAX_LONG_CHAT_TEXT_LEN = 600;
+constexpr uint8_t FRAG_HEADER_CHARS = 12;
+constexpr uint8_t FRAG_PART_CHARS = MAX_BODY_LEN - FRAG_HEADER_CHARS;
 
 // Maximum fragments per multi-packet message.
 constexpr uint8_t MAX_FRAGMENTS = 8;
@@ -236,31 +231,14 @@ constexpr uint8_t MESH_DEFAULT_TTL = 3;
 //  17      1     ttl            Time-to-live (decremented each hop)
 //  18      4     nextHop        32-bit little-endian next-hop node ID
 //  22      4     previousHop    32-bit little-endian previous-hop node ID
-//  26    var     body           Payload (bodyLen bytes, zero-padded to MAX_BODY_LEN)
-// 178      2     crc16          CRC-16/CCITT over bytes 0..177
+//  26    var     body           Payload (bodyLen bytes)
+// 26 + bodyLen   crc16          CRC-16/CCITT over header and body
 // ============================================================================
 constexpr size_t HEADER_LEN = 26;
 constexpr size_t MAX_PACKET_LEN = HEADER_LEN + MAX_BODY_LEN + 2;  // 26 + 152 + 2 = 180
 
 // Reserved node ID for broadcast messages.
 constexpr uint32_t BROADCAST_NODE = 0;
-
-// ============================================================================
-//  BLE Mesh constants
-// ============================================================================
-
-// Maximum number of persistent outbound BLE links to maintain concurrently.
-// Each link holds a NimBLEClient connection. ESP32 can typically handle 4-6.
-constexpr uint8_t BLE_LINK_POOL_SIZE = 4;
-
-// Active BLE link idle timeout — disconnect if no traffic for this duration.
-constexpr uint32_t BLE_LINK_IDLE_TIMEOUT_MS = 30000;
-
-// Interval between BLE link keepalive checks.
-constexpr uint32_t BLE_LINK_SERVICE_INTERVAL_MS = 2000;
-
-// Time between reconnect attempts for a dropped BLE link.
-constexpr uint32_t BLE_LINK_RECONNECT_INTERVAL_MS = 15000;
 
 // ============================================================================
 //  Timing constants (milliseconds)
@@ -314,9 +292,6 @@ constexpr uint32_t LORA_CCA_BUSY_MAX_MS = 900;
 constexpr uint32_t GROUP_ACK_DELAY_MIN_MS = 120;
 constexpr uint32_t GROUP_ACK_DELAY_MAX_MS = 850;
 
-// Heard ACK entries expire after this duration.
-constexpr uint32_t GROUP_ACK_SEEN_TTL_MS = 30000;
-
 // ============================================================================
 //  Store-and-Forward timing
 // ============================================================================
@@ -334,7 +309,7 @@ constexpr uint8_t STORE_FORWARD_MAX_MESSAGES = 20;
 //  Emergency message constants
 // ============================================================================
 
-// Emergency messages bypass the TX queue and send immediately via sendHelloImmediate-style.
+// Emergency messages take priority in the pending queue.
 // Emergency retries are faster.
 constexpr uint32_t EMERGENCY_ACK_TIMEOUT_MS = 1000;
 constexpr uint8_t EMERGENCY_MAX_RETRIES = 20;
@@ -346,7 +321,7 @@ constexpr uint8_t EMERGENCY_MAX_RETRIES = 20;
 // Node role type.
 enum class NodeRole : uint8_t {
   Relay = 0,  // Full mesh participation (forward/relay HELLOs)
-  Leaf  = 1,  // No forwarding, no HELLO beaconing — battery saving
+  Leaf  = 1,  // Local delivery and HELLOs, relay emergencies only
 };
 
 // ============================================================================
@@ -365,10 +340,6 @@ const char *const BLE_MESH_SERVICE_UUID = "7b3f0c70-3f7a-4f1d-a6aa-68fc0b4f6b01"
 
 // BLE GATT characteristic UUID for writing mesh packets.
 const char *const BLE_MESH_PACKET_UUID = "7b3f0c71-3f7a-4f1d-a6aa-68fc0b4f6b01";
-
-// 16-bit UUID used in BLE manufacturer advertisement data to identify
-// T-Deck mesh nodes during scanning.
-constexpr uint16_t BLE_MESH_ADV_UUID = 0xFD6F;  // Reserved for prototyping
 
 // ============================================================================
 //  UI Colors (RGB565 for T-Deck, monochrome aliases for Heltec V3)
@@ -455,14 +426,12 @@ struct PendingMessage {
   bool active = false;
   uint32_t destination = BROADCAST_NODE;
   uint32_t messageId = 0;
-  uint32_t conversation = BROADCAST_NODE;  // Destination for display grouping
-  bool prefersBle = false;                 // True if destination is BLE-reachable
   String body;                              // Pre-encrypted payload (hex string)
   uint8_t attempts = 0;                    // Number of transmit attempts so far
   uint32_t lastSentAt = 0;                 // Timestamp of last transmission
   bool isEmergency = false;                // True for emergency priority messages
   uint8_t fragmentCount = 0;              // >0 if this is a multi-fragment message
-  uint8_t fragmentIndex = 0;              // Index of this fragment (0..fragmentCount-1)
+  uint8_t fragmentIndex = 0;     // Generate this part on demand from the full body
   uint8_t storedSlotIndex = 0xFF;          // 0xFF = not from store, else index into storedMessages[]
 };
 
@@ -473,6 +442,7 @@ struct ChatEntry {
   uint32_t messageId = 0;
   bool outgoing = false;
   bool acked = false;
+  bool failed = false;
   bool direct = false;
   bool isEmergency = false;  // Show with red styling
 };
@@ -518,12 +488,14 @@ struct GroupAckJob {
   bool active = false;
   uint32_t dataSource = 0;
   uint32_t messageId = 0;
+  bool complete = false;
   uint32_t dueAt = 0;
 };
 
 // Record of a recently heard group ACK (used for suppression).
 struct HeardAck {
   bool active = false;
+  bool complete = false;
   uint32_t dataSource = 0;
   uint32_t messageId = 0;
   uint32_t lastSeenAt = 0;
@@ -549,25 +521,10 @@ struct BleNode {
   String address;  // BLE MAC address string
 };
 
-// Persistent outbound BLE link to a peer mesh node.
-// Unlike BleNode (which is just a scan record), a BleLink holds an
-// active NimBLEClient connection that is kept alive for low-latency
-// packet exchange.
-struct BleLink {
-  bool active = false;
-  uint32_t nodeId = 0;
-  NimBLEClient *client = nullptr;
-  NimBLERemoteCharacteristic *txChar = nullptr;  // peer's mesh packet characteristic
-  uint32_t connectedAt = 0;                      // when the connection was established
-  uint32_t lastActivityAt = 0;                   // last TX or RX over this link
-  uint32_t lastSeenAt = 0;                       // last confirmed peer was alive
-  String address;                                // BLE MAC address string
-  uint8_t addressType = 0;
-};
-
 // Fragment reassembly state for multi-packet messages.
 struct FragmentAssembly {
   bool active = false;
+  uint32_t destination = 0;
   uint32_t source = 0;
   uint32_t messageId = 0;
   uint8_t total = 0;
@@ -579,13 +536,12 @@ struct FragmentAssembly {
 // Store-and-forward: a message stored in flash for later delivery.
 struct StoredMessage {
   bool active = false;
+  bool queued = false;
+  bool needsReview = false;
   uint32_t destination = 0;
   uint32_t messageId = 0;
-  uint32_t conversation = 0;
-  String body;        // Pre-encrypted payload
-  String rawText;     // Original plaintext for display
-  bool isDirect = false;
-  String destName;    // Human-readable destination name
+  String body;  // Complete encrypted envelope, never a partial fragment.
+  uint8_t fragmentCount = 0;
   uint8_t attempts = 0;
   uint32_t nextRetryAt = 0;
 };
@@ -644,6 +600,7 @@ struct PacketStats {
 
 // Queued LoRa transmit job in the circular TX queue.
 struct LoRaTxJob {
+  bool trackSlot = true;
   bool active = false;
   uint8_t type = 0;
   size_t len = 0;
@@ -653,7 +610,10 @@ struct LoRaTxJob {
 
 // Queued BLE transmit job in the circular BLE queue.
 struct BleTxJob {
-  bool active = false;
+  char address[18] = {};
+  uint8_t addressType = 0;
+  bool fallback = false;
+  uint32_t queuedAt = 0;
   uint8_t type = 0;
   size_t len = 0;
   uint32_t target = BROADCAST_NODE;

@@ -120,6 +120,9 @@ void handleFrequencyInputChar(char key) {
   }
 }
 
+// Rejected submissions stay editable, including the original slash command.
+static bool submissionFailed = false;
+
 // --- Command handler ---
 
 // Parse and execute a slash command from the input line.
@@ -138,7 +141,7 @@ bool handleCommand(String line) {
     addLine("/sf 7-12 /cr 5-8 /pwr -9..22");
     addLine("/name <id> /key <secret>");
     statusLine = "commands shown";
-    appPrintln("Commands: /id /settings /freq <mhz> /bw <khz> /sf <5-12> /cr <5-8> /pwr <-9..22> /name <id> /key <secret> /to all|<node> /discover <node> /routes /defaults /send <msg>");
+    appPrintln("Commands: /id /settings /freq <mhz> /bw <khz> /sf <5-12> /cr <5-8> /pwr <-9..22> /name <id> /key <secret> /to all|<node> /discover <node> /routes /defaults /send <msg> /frag <msg> /store <msg> /emergency <msg> /sos /role leaf|relay /contacts /history");
     drawUi();
     return true;
   }
@@ -148,10 +151,7 @@ bool handleCommand(String line) {
   if (command.startsWith("/send ")) {
     String body = line.substring(6); body.trim();
     if (body.length() == 0) { statusLine = "empty message"; drawBottom(); return true; }
-    queueOutgoing(body);
-#ifdef BOARD_HELTEC_V3
-    appPrintln("Queued message.");
-#endif
+    submissionFailed = !queueOutgoing(body);
     drawUi(); return true;
   }
 
@@ -162,6 +162,13 @@ bool handleCommand(String line) {
     appPrintf("Name: %s\n", deviceName.c_str());
     appPrintf("LoRa: %s\n", settingsSummary().c_str());
     appPrintf("Destination: %s\n", selectedDestination == BROADCAST_NODE ? "ALL" : nodeIdHex(selectedDestination).c_str());
+    // Bench diagnostics are available on USB even when the dashboard is hidden.
+    appPrintf("Heap %u bytes, BLE scans %u, TX %u, RX %u, failures %u\n",
+              unsigned(ESP.getFreeHeap()), unsigned(packetStats.bleScans),
+              unsigned(packetStats.bleTx), unsigned(packetStats.bleRx),
+              unsigned(packetStats.bleConnectFail + packetStats.bleWriteFail));
+    if (bleReady && !bleTxBusy)
+      appPrintf("BLE clients %u\n", unsigned(NimBLEDevice::getCreatedClientCount()));
     statusLine = "settings shown"; drawUi(); return true;
   }
 
@@ -223,13 +230,16 @@ bool handleCommand(String line) {
     if (hasPendingMessages()) { statusLine = "finish pending send first"; drawUi(); return true; }
     String updatedKey = line.substring(5); updatedKey.trim();
     if (updatedKey.length() == 0 || updatedKey.length() > 32) { statusLine = "key 1..32 chars"; drawUi(); return true; }
-    encryptionKey = updatedKey; saveRadioSettings();
-#if ENABLE_FREQ_HOPPING
-    buildHopChannels();
-    hoppingSynced = false;
-    hopSlot = 0;
-    if (radioStarted && hopChannels != nullptr && hopCount > 0) retuneToFrequency(hopChannels[0]);
-#endif
+    if (radioTransmitting || bleTxBusy) { statusLine = "radio busy"; drawUi(); return true; }
+    const String previousKey = encryptionKey;
+    encryptionKey = updatedKey;
+    if (!applyRadioSettings(false)) {
+      encryptionKey = previousKey;
+      applyRadioSettings(false);
+      statusLine = "key change failed"; drawUi(); return true;
+    }
+    saveRadioSettings();
+    configureBleAdvertisement();
     addLine("key saved"); appPrintln("Encryption key saved.");
     statusLine = "key saved"; drawUi(); return true;
   }
@@ -246,23 +256,17 @@ bool handleCommand(String line) {
   if (command.startsWith("/frag ")) {
     String body = line.substring(6); body.trim();
     if (body.length() == 0) { statusLine = "empty message"; drawBottom(); return true; }
-    uint32_t dest = (chatTab == ChatTab::Direct && selectedDirectNode != 0) ? selectedDirectNode : BROADCAST_NODE;
-    if (!sendFragmented(body, dest, dest)) { drawUi(); return true; }
-    if (dest == BROADCAST_NODE) {
-      addGroupEntry("me [frag]: " + body.substring(0, MAX_LONG_CHAT_TEXT_LEN), YELLOW, 0, true, false);
-    } else {
-      addDirectEntry(dest, nodeDisplayName(dest), "me [frag]: " + body.substring(0, MAX_LONG_CHAT_TEXT_LEN), YELLOW, 0, true, false);
-    }
+    submissionFailed = !queueOutgoing(body, true);
     drawUi(); return true;
   }
 
   if (command.startsWith("/emergency ") || command == "/sos") {
     String body;
     if (command.startsWith("/sos")) body = "SOS EMERGENCY";
-    else body = command.substring(11);
+    else body = line.substring(11);
     body.trim();
     if (body.length() == 0) body = "SOS EMERGENCY";
-    sendEmergency(body);
+    submissionFailed = !queueOutgoing(body, false, true);
     drawUi(); return true;
   }
 
@@ -302,20 +306,7 @@ bool handleCommand(String line) {
   }
 
   if (command.startsWith("/store ")) {
-    // Manually store a message for later delivery (requires active direct destination)
-    String body = line.substring(7); body.trim();
-    if (body.length() == 0 || selectedDirectNode == 0) { statusLine = "/store <msg> (set /to first)"; drawBottom(); return true; }
-    StoredMessage sm;
-    sm.active = true;
-    sm.destination = selectedDirectNode;
-    sm.messageId = nextMessageId++;
-    sm.conversation = selectedDirectNode;
-    sm.body = encryptedPayloadFor(body);
-    sm.rawText = body;
-    sm.isDirect = true;
-    sm.destName = nodeDisplayName(selectedDirectNode);
-    storeMessage(sm);
-    addDirectEntry(selectedDirectNode, sm.destName, "stored: " + body, YELLOW, sm.messageId, true, false);
+    submissionFailed = !queueOutgoing(line.substring(7), false, false, true);
     drawUi(); return true;
   }
 
@@ -344,6 +335,7 @@ void handleInputChar(char key, bool commandsOnly, String *lineOverride) {
   if (key == 0x0C) { lineBuffer = ""; if (!commandsOnly) drawBottom(); return; }
 
   if (key == '\r' || key == '\n') {
+    if (serialLineJustSubmitted && key == '\n') { serialLineJustSubmitted = false; return; }
     if (serialLineJustSubmitted && lineBuffer.length() == 0) { serialLineJustSubmitted = false; return; }
     String submitted = lineBuffer;
     lineBuffer = "";
@@ -352,14 +344,16 @@ void handleInputChar(char key, bool commandsOnly, String *lineOverride) {
     submitted.trim();
     if (submitted.length() == 0) { if (!commandsOnly) { appPrintln("Type /help for commands."); drawUi(); } return; }
     if (commandsOnly && !submitted.startsWith("/")) { statusLine = "ignored uart noise"; return; }
-    appPrintln("> " + submitted);
+    if (!submitted.startsWith("/")) appPrintln("> " + submitted);
 #endif
+    submissionFailed = false;
     if (!handleCommand(submitted)) {
       if (commandsOnly) { statusLine = "commands need /"; drawBottom(); return; }
-      queueOutgoing(submitted);
-#ifdef BOARD_HELTEC_V3
-      appPrintln("Queued message.");
-#endif
+      submissionFailed = !queueOutgoing(submitted);
+    }
+    if (submissionFailed) {
+      lineBuffer = submitted;
+      appPrintln(statusLine);
     }
     drawUi();
     return;
@@ -370,7 +364,9 @@ void handleInputChar(char key, bool commandsOnly, String *lineOverride) {
     return;
   }
 
-  if (isPrintable(key) && lineBuffer.length() < MAX_LONG_CHAT_TEXT_LEN) {
+  // One extra byte lets the submit path reject overflow instead of sending
+  // an apparently valid prefix. Reserve room for a command prefix too.
+  if (isPrintable(key) && lineBuffer.length() < MAX_LONG_CHAT_TEXT_LEN + 12) {
     serialLineJustSubmitted = false;
     lineBuffer += key;
     if (!commandsOnly) drawBottom();

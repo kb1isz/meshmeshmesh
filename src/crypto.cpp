@@ -38,7 +38,7 @@ int8_t fromHexNibble(char value) {
 // Returns a String of length 2 * len.
 String bytesToHex(const uint8_t *data, size_t len) {
   String out;
-  out.reserve(len * 2);
+  if (!out.reserve(len * 2)) return "";
   for (size_t i = 0; i < len; ++i) {
     out += hexNibble(data[i] >> 4);
     out += hexNibble(data[i]);
@@ -117,7 +117,10 @@ bool aesCtrCrypt(const uint8_t key[AES_KEY_LEN], const uint8_t nonce[AES_BLOCK_L
 // The nonce is generated from the ESP32 hardware RNG (esp_fill_random).
 // Returns an empty string on encryption failure.
 String encryptedPayloadFor(const String &message) {
-  String plain = deviceName.substring(0, 16) + "\n" + message.substring(0, MAX_LONG_CHAT_TEXT_LEN);
+  if (!message.length() || message.length() > MAX_LONG_CHAT_TEXT_LEN) return "";
+  const String name = deviceName.substring(0, 16);
+  String plain = name + "\n" + message;
+  if (plain.length() != name.length() + 1 + message.length()) return "";
   uint8_t key[AES_KEY_LEN];
   uint8_t nonce[AES_BLOCK_LEN];
   uint8_t compressed[16 + 1 + MAX_LONG_CHAT_TEXT_LEN];
@@ -129,7 +132,7 @@ String encryptedPayloadFor(const String &message) {
 
   // Compress before encrypting
   const size_t uncompressedLen = min(static_cast<size_t>(plain.length()), sizeof(compressed));
-  const size_t compressedLen = smaz_compress(plain.c_str(), uncompressedLen, compressed);
+  const size_t compressedLen = smaz_compress(plain.c_str(), uncompressedLen, compressed, sizeof(compressed));
   if (compressedLen == 0 || compressedLen > sizeof(cipher)) {
     memset(key, 0, sizeof(key));
     memset(nonce, 0, sizeof(nonce));
@@ -164,7 +167,7 @@ bool decryptPayload(const String &body, String &sender, String &message) {
   uint8_t framed[AES_BLOCK_LEN + 16 + 1 + MAX_LONG_CHAT_TEXT_LEN];
   uint8_t key[AES_KEY_LEN];
   uint8_t decrypted[sizeof(framed) - AES_BLOCK_LEN];
-  char decompressed[SMAZ_MAX_DECOMPRESSED];
+  char decompressed[16 + 1 + MAX_LONG_CHAT_TEXT_LEN + 1];
   size_t framedLen = 0;
 
   if (!hexToBytes(body, framed, sizeof(framed), framedLen) || framedLen <= AES_BLOCK_LEN) return false;
@@ -189,7 +192,8 @@ bool decryptPayload(const String &body, String &sender, String &message) {
   memset(decompressed, 0, sizeof(decompressed));
 
   const int separator = decoded.indexOf('\n');
-  if (separator <= 0) return false;
+  if (decoded.length() != decompressedLen || separator <= 0 || separator > 16 ||
+      decoded.length() - separator - 1 > MAX_LONG_CHAT_TEXT_LEN) return false;
   sender = decoded.substring(0, separator);
   message = decoded.substring(separator + 1);
   return sender.length() > 0 && message.length() > 0;

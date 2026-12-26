@@ -28,10 +28,7 @@ uint8_t bandwidthIndex(float bandwidth) {
 
 bool validRadioSettings(const RadioSettings &settings) {
   return settings.frequency >= 150.0 && settings.frequency <= 960.0 &&
-         (settings.bandwidth == 7.8 || settings.bandwidth == 10.4 || settings.bandwidth == 15.6 ||
-          settings.bandwidth == 20.8 || settings.bandwidth == 31.25 || settings.bandwidth == 41.7 ||
-          settings.bandwidth == 62.5 || settings.bandwidth == 125.0 || settings.bandwidth == 250.0 ||
-          settings.bandwidth == 500.0) &&
+         settings.bandwidth == normalizedBandwidth(settings.bandwidth) &&
          settings.spreadingFactor >= 5 && settings.spreadingFactor <= 12 &&
          settings.codingRate >= 5 && settings.codingRate <= 8 &&
          settings.txPower >= -9 && settings.txPower <= 22;
@@ -82,10 +79,13 @@ void saveRadioSettings() {
   preferences.end();
 }
 
-// Forward declaration for computeMaxPacketAirtimeMs() which is defined later in this file.
-static uint32_t computeMaxPacketAirtimeMs();
+// A failed setup must never leave old timing active on a new radio.
+static void resetHopping();
 
-bool applyRadioSettings(bool haltOnFailure) {
+bool applyRadioSettings(bool /*boot*/) {
+  if (radioTransmitting) return false;
+  hoppingSynced = false;
+  hopSlot = 0xFF;
   radioPacketReceived = false;
   const int state = radio.begin(radioSettings.frequency, radioSettings.bandwidth,
                                 radioSettings.spreadingFactor, radioSettings.codingRate,
@@ -102,19 +102,29 @@ bool applyRadioSettings(bool haltOnFailure) {
   // bytes of every packet (encodePacket/decodePacket). Enabling SX1262 hardware
   // CRC causes readData() to return ERR_WRONG_MODEM (-7) on mismatch, which
   // prevents our software decode from ever seeing the bytes.
-  radio.setCRC(false); radio.setDio1Action(onRadioPacketReceived);
-  radio.startReceive(); statusLine = "ready " + settingsSummary();
+  radio.setDio1Action(onRadioPacketReceived);
+  if (radio.setCRC(false) != RADIOLIB_ERR_NONE || radio.startReceive() != RADIOLIB_ERR_NONE) {
+    radioStarted = false;
+    statusLine = "radio RX init failed";
+    return false;
+  }
+  statusLine = "ready " + settingsSummary();
 
   // Compute dynamic hop interval based on max packet airtime.
   // One TX per slot: 2× airtime for TX + guard time. Clamped to minimum 2000ms.
-  const uint32_t airtime = computeMaxPacketAirtimeMs();
+  const uint32_t airtime = (radio.getTimeOnAir(MAX_PACKET_LEN) + 999) / 1000;
   hopIntervalMs = max(static_cast<uint32_t>(2000), airtime * 2);
   hopLastTxSlot = 0xFF;
   hopLastRxSlot = 0xFF;
 #if ENABLE_FREQ_HOPPING
-  buildHopChannels();
+  if (!buildHopChannels()) {
+    radioStarted = false;
+    statusLine = "invalid hop table";
+    addLine(statusLine);
+    return false;
+  }
 #endif
-
+  resetHopping();
   return true;
 }
 
@@ -143,7 +153,7 @@ void cycleDraftOption(uint8_t row) {
 }
 
 void saveDraftSettings() {
-  if (hasPendingMessages()) { statusLine = "finish pending send first"; drawSettingsScreen(); return; }
+  if (hasPendingMessages() || radioTransmitting || bleTxBusy) { statusLine = "finish pending send first"; drawSettingsScreen(); return; }
   draftSettings.frequency = draftFrequencyText.toFloat();
   draftSettings.bandwidth = normalizedBandwidth(draftSettings.bandwidth);
   draftDeviceName.trim(); draftEncryptionKey.trim();
@@ -169,7 +179,7 @@ void saveDraftSettings() {
 }
 
 bool applyCommandSettings(const RadioSettings &updated, const String &label) {
-  if (hasPendingMessages()) { statusLine = "finish pending send first"; drawBottom(); drawSettingsScreen(); return true; }
+  if (hasPendingMessages() || radioTransmitting || bleTxBusy) { statusLine = "finish pending send first"; drawBottom(); drawSettingsScreen(); return true; }
   if (!validRadioSettings(updated)) { statusLine = "invalid setting"; drawBottom(); drawSettingsScreen(); return true; }
   const RadioSettings previous = radioSettings;
   radioSettings = updated;
@@ -238,260 +248,136 @@ void handleTouchPoint(int16_t x, int16_t y) {
 }
 
 // ============================================================================
-//  Frequency hopping — Epoch-based time-slotted FHSS
-//
-//  All devices compute hopSlot from a shared time formula:
-//    networkTime = millis() + hopEpochOffset
-//    hopSlot = (networkTime / HOP_INTERVAL_MS) % HOP_COUNT
-//
-//  hopEpochOffset aligns each device's local millis() to the network epoch.
-//  It is computed from any received HELLO and corrected on-the-fly, so there
-//  is no free-running clock drift.
-// ============================================================================
+// Frequency hopping. hopSlot is always the physical channel (0xff if unknown).
+// Offset and deadlines use unsigned millisecond arithmetic across timer wrap.
+static bool epochKnown = false;
+static uint32_t rendezvousAt, nextProbeAt;
+static bool announceEpoch = false;
+static uint32_t lastVisit = UINT32_MAX;
 
-// Compute the LoRa packet airtime for the maximum payload size (MAX_PACKET_LEN bytes)
-// using the standard Semtech LoRa airtime formula.
-// Returns the time in ms for a single 180-byte packet at the current settings.
-static uint32_t computeMaxPacketAirtimeMs() {
-  // SF = spreading factor (7-12), BW = bandwidth in Hz, CR = coding rate (5=4/5, 6=4/6, 7=4/7, 8=4/8)
-  const uint32_t bwHz = static_cast<uint32_t>(radioSettings.bandwidth * 1000.0f);
-  const uint8_t sf = radioSettings.spreadingFactor;
-  const uint8_t crDenom = radioSettings.codingRate; // denominator of code rate (5-8)
-
-  // Symbol period: Tsym = 2^SF / BW (in seconds)
-  const double bwExp = static_cast<double>(bwHz);
-  const double tsym = static_cast<double>(1UL << sf) / bwExp; // seconds
-
-  // Preamble duration: (preamble_length + 4.25) * Tsym
-  // SX1262 default preamble = 8 symbols
-  const double tPreamble = (8.0 + 4.25) * tsym;
-
-  // Payload symbols formula (Semtech SX1262 datasheet):
-  // payloadSymbNb = 8 + max(ceil((8 * PL - 4 * SF + 28 + 16*CRC - 20*H) / (4 * (SF - 2*DE))) * (CR + 4), 0)
-  // PL = payload bytes, SF = spreading factor, CRC = 0 (disabled), H = 0 (explicit header), DE = low data rate optimization
-  const double pl = static_cast<double>(MAX_PACKET_LEN);
-  const double de = (bwHz <= 125000 && sf >= 11) ? 1.0 : 0.0;
-  const double cr = static_cast<double>(crDenom);
-  const double h = 0.0; // explicit header
-  const double crc = 0.0; // hardware CRC disabled
-
-  double payloadSymbNb = 8.0 + ceil((8.0 * pl - 4.0 * sf + 28.0 + 16.0 * crc - 20.0 * h)
-                            / (4.0 * (sf - 2.0 * de)))
-                         * (cr + 4.0);
-  if (payloadSymbNb < 0) payloadSymbNb = 0;
-
-  // Total packet time: Tpacket = tPreamble + payloadSymbNb * Tsym
-  const double tPacket = (tPreamble + payloadSymbNb * tsym) * 1000.0; // ms
-
-  return static_cast<uint32_t>(ceil(tPacket));
+// Restart discovery after boot or settings changes, without blocking the UI.
+static void resetHopping() {
+  hoppingSynced = epochKnown = announceEpoch = false;
+  hopSlot = 0xFF;
+  hopEpochOffset = 0;
+  lastVisit = UINT32_MAX;
+  rendezvousAt = nextProbeAt = millis();
+  resetHelloSchedule();
+  if (ENABLE_FREQ_HOPPING) statusLine = "FHSS discovery";
 }
 
-void buildHopChannels() {
-  // Compute number of channels that fit in the ISM band at the current bandwidth.
-  const float bwMHz = radioSettings.bandwidth / 1000.0f;
-  const uint8_t bwKhz = static_cast<uint8_t>(radioSettings.bandwidth);
-  const uint8_t channels = static_cast<uint8_t>((HOP_BAND_MAX_MHZ - HOP_BAND_MIN_MHZ) / bwMHz);
-  if (channels < 2) {
-    return;
+// Build off to the side. Cap very narrow channels to the representable index
+// range and distribute them across the band rather than wrapping a byte count.
+bool buildHopChannels() {
+  const float width = radioSettings.bandwidth / 1000.0f;
+  const float band = HOP_BAND_MAX_MHZ - HOP_BAND_MIN_MHZ;
+  if (!(width > 0 && band >= 2 * width && HOP_BAND_MIN_MHZ >= 150 &&
+        HOP_BAND_MAX_MHZ <= 960)) return false;
+  const uint8_t count = static_cast<uint8_t>(min(255.0f, band / width));
+  float *channels = static_cast<float *>(malloc(count * sizeof(float)));
+  if (!channels) return false;
+  const float spacing = band / width > 255 ? band / count : width;
+  for (unsigned i = 0; i < count; ++i)
+    channels[i] = HOP_BAND_MIN_MHZ + (i + 0.5f) * spacing;
+
+  uint8_t key[AES_KEY_LEN];
+  deriveEncryptionKey(key);
+  uint32_t seed = (uint32_t(key[0]) << 24) | (uint32_t(key[1]) << 16) |
+                  (uint32_t(key[2]) << 8) | key[3];
+  memset(key, 0, sizeof(key));
+  for (unsigned i = count - 1; i > 0; --i) {
+    seed = seed * 1103515245u + 12345u;
+    const unsigned j = seed % (i + 1);
+    const float tmp = channels[i];
+    channels[i] = channels[j];
+    channels[j] = tmp;
   }
-
-  // Allocate/free the hop channel array.
-  if (hopChannels != nullptr) free(hopChannels);
-  hopChannels = static_cast<float *>(malloc(channels * sizeof(float)));
-  if (hopChannels == nullptr) {
-    hopCount = 0;
-    return;
-  }
-  hopCount = channels;
-
-  // Generate evenly spaced channels across the full ISM band.
-  for (uint8_t i = 0; i < hopCount; ++i) {
-    hopChannels[i] = HOP_BAND_MIN_MHZ + (i + 0.5f) * bwMHz;
-  }
-
-  // Shuffle using encryption key as seed (same algorithm as before).
-  uint8_t keyHash[AES_KEY_LEN]; deriveEncryptionKey(keyHash);
-  uint32_t seed = (static_cast<uint32_t>(keyHash[0]) << 24) | (static_cast<uint32_t>(keyHash[1]) << 16)
-                | (static_cast<uint32_t>(keyHash[2]) << 8) | static_cast<uint32_t>(keyHash[3]);
-  for (uint8_t i = hopCount - 1; i > 0; --i) {
-    seed = seed * 1103515245 + 12345;
-    const uint8_t j = static_cast<uint8_t>(seed % (i + 1));
-    const float tmp = hopChannels[i]; hopChannels[i] = hopChannels[j]; hopChannels[j] = tmp;
-  }
-
-}
-
-// Compute the synchronized network time (local millis() corrected by epoch offset).
-int32_t hopNetworkTime() {
-  return static_cast<int32_t>(millis()) + hopEpochOffset;
-}
-
-// Compute the current hop slot for a given network time.
-// Works correctly for negative networkTime via unsigned wrapping:
-// casting int32_t to uint32_t and then modulo gives the correct result.
-uint8_t hopNetworkSlot(int32_t networkTime) {
-  if (hopCount == 0 || hopIntervalMs == 0) return 0;
-  // Cast to uint32_t wraps negative values correctly for modulo arithmetic.
-  return static_cast<uint8_t>((static_cast<uint32_t>(networkTime) / hopIntervalMs) % hopCount);
-}
-
-// Milliseconds remaining in the current hop slot.
-uint32_t hopSlotRemainingMs(int32_t networkTime) {
-  if (hopIntervalMs == 0) return 0;
-  const uint32_t pos = networkTime >= 0 ? static_cast<uint32_t>(networkTime) : 0;
-  const uint32_t elapsed = pos % hopIntervalMs;
-  return hopIntervalMs - elapsed;
-}
-
-// Track time of last sync for diagnostics on the mesh dashboard.
-extern uint32_t lastHopSyncAt;
-
-// Apply a sync signal from a remote HELLO.
-// remoteSlot        = the sender's hopSlot
-// remoteNetworkTime = the sender's hopNetworkTime() at transmission time
-//
-// The sender computes its network time as (senderMillis + senderEpochOffset).
-// The sender's slot is: (networkTime / HOP_INTERVAL_MS) % HOP_COUNT.
-//
-// For us to be on the same slot at the same wall-clock moment, we need:
-//   (now + hopEpochOffset) / HOP_INTERVAL_MS % HOP_COUNT == remoteSlot
-//
-// At the moment the sender transmitted, senderNetworkTime was remoteNetworkTime
-// and the sender was on remoteSlot. We received it at our local millis() + ε.
-// Setting hopEpochOffset = remoteNetworkTime - localMillis makes our network
-// time equal the sender's network time (ignoring propagation delay ε).
-//
-// The offset is set directly (no smoothing). Within ±HOP_INTERVAL_MS of any
-// valid offset, the modulo preserves the correct slot — integer rounding buys
-// nothing and only causes drift.
-void applyHopSync(uint8_t remoteSlot, int32_t remoteNetworkTime) {
-  if (hopChannels == nullptr || hopCount == 0) return;
-  hopEpochOffset = remoteNetworkTime - static_cast<int32_t>(millis());
-  // Snap hopSlot to current network time, but do NOT retune or set
-  // hoppingSynced here. The caller decides when to mark us as synced.
-  // Parsing a HELLO during boot sweep should update the offset but not
-  // stop the sweep — another HELLO or the sweep conclusion will lock it in.
-  const int32_t nt = hopNetworkTime();
-  hopSlot = hopNetworkSlot(nt);
-  (void)remoteSlot;
-}
-
-// Tune radio to a specific frequency. Returns false if the radio is busy
-// (transmitting or actively receiving), or if the frequency change fails.
-bool retuneToFrequency(float freq) {
-  if (!radioStarted || radioTransmitting) return false;
-  // Don't retune if a packet is currently arriving (ISR fired but not yet
-  // processed). The pending hop will be caught on the next serviceHopping() call.
-  if (radioPacketReceived) return false;
-  const int state = radio.setFrequency(freq);
-  if (state != RADIOLIB_ERR_NONE) return false;
-  radio.startReceive();
+  free(hopChannels);
+  hopChannels = channels;
+  hopCount = count;
+  hopSlot = 0xFF;
   return true;
 }
 
-// Boot-time sync: rendezvous on a single channel until an authoritative network
-// sync is heard. If none is heard before HOP_RENDEZVOUS_TIMEOUT_MS, this node
-// starts a new cold-boot epoch and broadcasts it on channel 0.
-//
-// Strategy:
-//  - Tune to hopChannels[0] (the well-known rendezvous frequency).
-//  - First transmit a non-authoritative discovery HELLO immediately, then listen
-//    for a full hop interval. This guarantees the booter catches any reply from
-//    a synced device even if the synced device responds after stagger + airtime.
-//  - Repeat: TX, listen-hopIntervalMs, TX, listen. A synced device visiting
-//    channel 0 will send at most one HELLO per slot, and the booter's long
-//    listen window ensures it doesn't miss the reply.
-//  - As soon as an authoritative SYNC HELLO arrives, parseHelloSlot() computes
-//    hopEpochOffset and sets hoppingSynced = true.
-//  - On timeout, cold-start the epoch with current slot pinned to channel 0 and
-//    immediately broadcast an authoritative SYNC HELLO for other waiting nodes.
-void hoppingBootSync() {
-  if (!radioStarted || hopChannels == nullptr || hopCount == 0) return;
-  const float rendezvousFreq = hopChannels[0];
-  if (!retuneToFrequency(rendezvousFreq)) return;
-  radio.startReceive();
+// Network time remains valid while a physical retune is deferred.
+uint32_t hopNetworkTime() { return millis() + hopEpochOffset; }
 
-  const uint32_t scanStart = millis();
-
-  while (!hoppingSynced) {
-    serviceBlePacket();
-    serviceBleLocation();
-
-    if (millis() - scanStart >= HOP_RENDEZVOUS_TIMEOUT_MS) {
-      hopSlot = 0;
-      hopEpochOffset = -static_cast<int32_t>(millis());
-      hoppingSynced = true;
-      lastHopSyncAt = millis();
-      retuneToFrequency(hopChannels[0]);
-      statusLine = "FHSS cold start";
-      drawBottom();
-      sendHelloImmediate(false, true);
-      break;
-    }
-
-    // Transmit discovery HELLO first.
-    statusLine = "FHSS ch0 TX " + String((millis() - scanStart) / 1000) + "s";
-    drawBottom();
-    sendHelloImmediate(true, false);
-    queueBleHelloBroadcast(false);
-
-    // Then listen for a full hop interval. The reply from a synced device
-    // will arrive within the airtime (~350ms @ SF10/125kHz) plus 0-50ms
-    // backoff, so a full hop interval gives huge margin.
-    if (hoppingSynced) break;
-    statusLine = "FHSS ch0 listen " + String((millis() - scanStart) / 1000) + "s";
-    drawBottom();
-    const uint32_t listenDeadline = millis() + hopIntervalMs;
-    while (millis() < listenDeadline && !hoppingSynced) {
-      serviceRadio();
-      serviceBlePacket();
-      serviceBleLocation();
-      delay(5);
-    }
-  }
-
-  lastHopSyncAt = millis();
-  // If BLE provided the sync while this routine was listening on the
-  // rendezvous channel, the timing model is current but the SX1262 may still
-  // be tuned to channel 0. Align the radio with the accepted FHSS slot before
-  // returning to the main loop.
-  retuneToFrequency(hopChannels[hopSlot]);
-  statusLine = "FHSS synced slot " + String(hopSlot + 1);
-  drawBottom();
+uint8_t hopNetworkSlot(uint32_t nt) {
+  return hopCount && hopIntervalMs ? (nt / hopIntervalMs) % hopCount : 0;
 }
 
-// Called every loop iteration. Computes the current hop slot from the
-// synchronized network time and retunes if the slot changed.
-//
-// Key difference from the old design: slot is computed mathematically from
-// (millis() + hopEpochOffset), so even if a hop was deferred because the radio
-// was busy, the next call will compute the correct current slot — no
-// accumulated error.
-//
-// Proactive HELLO: on the device's dedicated rendezvous slot (localNodeId % hopCount),
-// quickly tune to ch0, send a HELLO, and return to the slot channel. This ensures
-// booting devices hear at least one HELLO per full cycle while spending minimal
-// time away from the active slot channel.
-void serviceHopping() {
-  if (!ENABLE_FREQ_HOPPING) return;
-  if (!hoppingSynced || !radioStarted) return;
-  if (hopChannels == nullptr || hopCount == 0) return;
+// Only compatible, internally consistent timing can establish an epoch.
+// Transport age advances the sender timestamp, including LoRa airtime.
+bool applyHopSync(uint8_t slot, uint32_t nt, uint16_t fingerprint, uint32_t age) {
+  if (!ENABLE_FREQ_HOPPING || !radioStarted || !hopChannels || !hopCount ||
+      !hopIntervalMs || epochKnown || fingerprint != radioSettingsFingerprint() ||
+      slot >= hopCount || slot != hopNetworkSlot(nt) || age >= hopIntervalMs) return false;
+  hopEpochOffset = nt + age - millis();
+  epochKnown = true;
+  return true;
+}
 
-  // Don't hop while transmitting — the slot calculation will catch us up.
-  if (radioTransmitting) return;
-
-  const int32_t nt = hopNetworkTime();
-  const uint8_t newSlot = hopNetworkSlot(nt);
-  if (newSlot == hopSlot) return;
-
-  hopSlot = newSlot;
-
-  // Proactive HELLO on the rendezvous channel for this device's dedicated slot.
-  if (hopSlot == static_cast<uint8_t>(localNodeId % hopCount)) {
-    retuneToFrequency(hopChannels[0]);
-    sendHelloImmediate(false, true);  // trackSlot=false — don't block data/ACK in this slot
-    retuneToFrequency(hopChannels[hopSlot]);
-  } else {
-    retuneToFrequency(hopChannels[hopSlot]);
+// Commit the channel only once the SX1262 is back in receive mode.
+static bool tuneSlot(uint8_t slot) {
+  if (!radioStarted || !hopChannels || slot >= hopCount || radioTransmitting || radioPacketReceived)
+    return false;
+  if (slot == hopSlot) return true;
+  hopSlot = 0xFF;
+  if (radio.setFrequency(hopChannels[slot]) != RADIOLIB_ERR_NONE ||
+      radio.startReceive() != RADIOLIB_ERR_NONE) {
+    hoppingSynced = false;
+    statusLine = "retune failed, retrying";
+    return false;
   }
+  hopSlot = slot;
+  return true;
+}
+
+// Schedule one rendezvous probe per interval. The normal TX completion path
+// services HELLOs too, so a busy radio can defer any transition safely.
+void serviceHopping() {
+  if (!ENABLE_FREQ_HOPPING || !radioStarted || !hopChannels || !hopCount || !hopIntervalMs) return;
+  if (radioTransmitting || radioPacketReceived) return;
+  const uint32_t now = millis();
+  if (!epochKnown) {
+    if (!tuneSlot(0)) return;
+    if (now - rendezvousAt >= HOP_RENDEZVOUS_TIMEOUT_MS) {
+      hopEpochOffset = 0u - now;
+      epochKnown = announceEpoch = true;
+    } else {
+      if (!timeBefore(nextProbeAt) && sendHelloImmediate(false, false)) {
+        nextProbeAt = now + hopIntervalMs;
+        queueBleHelloBroadcast(false);
+      }
+      return;
+    }
+  }
+  const uint32_t nt = hopNetworkTime();
+  const uint8_t desired = hopNetworkSlot(nt);
+  const uint32_t interval = nt / hopIntervalMs;
+  if (hoppingSynced && lastVisit != interval && desired == localNodeId % hopCount) {
+    if (!tuneSlot(0)) return;
+    if (sendHelloImmediate(false, true)) {
+      lastVisit = interval;
+      return;  // Return to the desired slot after TX completion.
+    }
+  }
+  if (!tuneSlot(desired)) return;
+  if (!hoppingSynced) {
+    hoppingSynced = true;
+    lastHopSyncAt = now;
+    lastVisit = interval;
+    statusLine = "FHSS synced";
+    drawBottom();
+  }
+  if (announceEpoch && sendHelloImmediate(true, true)) {
+    announceEpoch = false;
+    queueBleHelloBroadcast(true);
+  }
+}
+
+// Only start data transmissions when the radio matches the current epoch.
+bool radioOnNetwork() {
+  return radioStarted && (!ENABLE_FREQ_HOPPING ||
+      (hoppingSynced && hopChannels && hopSlot < hopCount && hopSlot == hopNetworkSlot(hopNetworkTime())));
 }

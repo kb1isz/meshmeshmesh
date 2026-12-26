@@ -38,22 +38,13 @@ static const char *smaz_cb[] = {
   " te:", " th:", " to:", " wa:", " we:", " wh:", " wo", " ye"
 };
 
-// Encode a codebook index into the output buffer.
-// Indexes 0..253 occupy one byte (the index itself).
-static size_t smaz_encode_index(uint8_t *out, size_t offset, uint8_t idx) {
-  out[offset] = idx;
-  return 1;
-}
-
-// Compress a null-terminated string `in` of length `inLen` into `out`.
-// `out` must be at least `inLen` bytes (compression may expand pathological data).
-// Returns the number of bytes written to `out`, or 0 on failure.
-size_t smaz_compress(const char *in, size_t inLen, uint8_t *out) {
+// Return zero on empty input or insufficient space. A literal uses two bytes.
+size_t smaz_compress(const char *in, size_t inLen, uint8_t *out, size_t capacity) {
   if (inLen == 0) return 0;
 
   size_t ipos = 0;   // input position
   size_t opos = 0;   // output position
-  (void)opos;
+
 
   // Try to find longest codebook match at current position.
   // For each input position, scan codebook entries and pick the longest match.
@@ -79,21 +70,13 @@ size_t smaz_compress(const char *in, size_t inLen, uint8_t *out) {
 
     if (bestIdx != 0xFF) {
       // Codebook match — encode the index
+      if (opos >= capacity) return 0;
       out[opos++] = bestIdx;
       ipos += bestLen;
     } else {
-      // No codebook match — output literal byte with escape:
-      // Escape is done by trying verbatim char, but if it happens
-      // to be a valid codebook index, we use a different approach.
-      // Smaz convention: literal bytes 0..253 that aren't in the
-      // codebook are output directly. If the byte IS a codebook
-      // index but we want it as literal, we use a special escape
-      // which is: output 254 (unused codebook slot) followed by the literal.
-      uint8_t c = static_cast<uint8_t>(in[ipos]);
-      // Check if this byte value is a valid codebook index that would
-      // decode to something different. Since codebook covers all 254
-      // index values, any byte 0..253 is a valid compressed token.
-      // Bytes 254 and 255 are unused — we use 254 as literal escape.
+      // Reserve both bytes before writing an escaped literal.
+      if (capacity - opos < 2) return 0;
+      const uint8_t c = static_cast<uint8_t>(in[ipos]);
       out[opos++] = 254;  // escape prefix
       out[opos++] = c;    // literal byte
       ipos++;
@@ -103,7 +86,7 @@ size_t smaz_compress(const char *in, size_t inLen, uint8_t *out) {
 }
 
 // Decompress compressed data `in` of length `inLen` into `out`.
-// `out` must be at least SMAZ_MAX_DECOMPRESSED bytes.
+// Reject a short output buffer, including space for the terminator.
 // Returns the number of bytes written to `out`, or 0 on failure.
 size_t smaz_decompress(const uint8_t *in, size_t inLen, char *out, size_t outCapacity) {
   if (inLen == 0 || outCapacity == 0) return 0;
@@ -112,7 +95,7 @@ size_t smaz_decompress(const uint8_t *in, size_t inLen, char *out, size_t outCap
   size_t opos = 0;   // output position
 
   while (ipos < inLen) {
-    if (opos >= outCapacity - 1) break;  // leave room for null terminator
+    if (opos >= outCapacity - 1) return 0;  // leave room for null terminator
 
     uint8_t token = in[ipos++];
 
@@ -120,7 +103,7 @@ size_t smaz_decompress(const uint8_t *in, size_t inLen, char *out, size_t outCap
       // Token is a codebook index
       const char *entry = smaz_cb[token];
       size_t entryLen = strlen(entry);
-      if (opos + entryLen >= outCapacity) break;
+      if (entryLen >= outCapacity - opos) return 0;
       memcpy(out + opos, entry, entryLen);
       opos += entryLen;
     } else if (token == 254) {

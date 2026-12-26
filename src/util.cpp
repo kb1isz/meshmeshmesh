@@ -85,9 +85,10 @@ uint16_t radioSettingsFingerprint() {
   payload[10] = static_cast<uint8_t>(hopMax10 & 0xFF);
   payload[11] = static_cast<uint8_t>(hopMax10 >> 8);
   payload[12] = hopCount;
-  payload[13] = 0;
-  payload[14] = 0;
-  payload[15] = 0;
+  // Dwell time is part of timing compatibility.
+  payload[13] = hopIntervalMs & 0xFF;
+  payload[14] = (hopIntervalMs >> 8) & 0xFF;
+  payload[15] = (hopIntervalMs >> 16) & 0xFF;
   return crc16Ccitt(payload, sizeof(payload));
 }
 
@@ -187,6 +188,8 @@ void markAckedInBuffer(ChatBuffer &buffer, uint32_t messageId) {
   for (uint8_t i = 0; i < buffer.count; ++i) {
     ChatEntry &entry = buffer.entries[i];
     if (entry.outgoing && entry.messageId == messageId) {
+      if (entry.failed && entry.text.endsWith(" failed")) entry.text.remove(entry.text.length() - 7);
+      entry.failed = false;
       entry.acked = true; entry.color = GREEN;
       if (!entry.text.endsWith(" ack")) entry.text += " ack";
     }
@@ -206,7 +209,8 @@ void markFailedInBuffer(ChatBuffer &buffer, uint32_t messageId) {
     ChatEntry &entry = buffer.entries[i];
     if (entry.outgoing && entry.messageId == messageId && !entry.acked) {
       entry.color = RED;
-      if (!entry.text.endsWith(" failed")) entry.text += " failed";
+      if (!entry.failed) entry.text += " failed";
+      entry.failed = true;
     }
   }
 }

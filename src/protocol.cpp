@@ -3,7 +3,7 @@
 //
 // Implements the on-wire packet format defined in config.h:
 //   [2 magic][1 version][1 type][4 source][4 dest][4 msgId][1 bodyLen][1 ttl]
-//   [4 nextHop][4 prevHop][bodyLen bytes body + zero-padding][2 CRC16-CCITT]
+//   [4 nextHop][4 prevHop][bodyLen bytes body][2 CRC16-CCITT]
 //
 // All multi-byte integers are little-endian.
 // ============================================================================
@@ -41,16 +41,11 @@ uint32_t readU32(const uint8_t *buffer, size_t offset) {
 
 // Encode a mesh packet into the wire format buffer.
 //
-// The output buffer `out` must be at least MAX_PACKET_LEN bytes.
-// The body is copied up to MAX_BODY_LEN bytes; the remaining body area is
-// zero-padded. The CRC is computed over the entire MAX_PACKET_LEN - 2 bytes
-// (header + full body area), meaning trailing zeros contribute to the CRC.
-// This is intentional: a receiver that gets a truncated packet will fail CRC.
-//
-// Returns the total encoded length (always MAX_PACKET_LEN).
+// Caller supplies MAX_PACKET_LEN bytes. Return the actual length or zero
+// before writing anything if the application body cannot fit.
 size_t encodePacket(uint8_t type, uint32_t source, uint32_t destination, uint32_t messageId, uint8_t ttl, uint32_t nextHop, const String &body, uint8_t *out) {
-  memset(out, 0, MAX_PACKET_LEN);
-  const uint8_t bodyLen = min(static_cast<size_t>(body.length()), static_cast<size_t>(MAX_BODY_LEN));
+  if (!out || body.length() > MAX_BODY_LEN) return 0;
+  const uint8_t bodyLen = static_cast<uint8_t>(body.length());
   out[0] = 'T';
   out[1] = 'D';
   out[2] = PACKET_VERSION;
@@ -105,7 +100,7 @@ bool decodePacket(const uint8_t *buffer, size_t len, Packet &packet) {
   for (uint8_t i = 0; i < bodyLen; ++i) packet.body += static_cast<char>(buffer[HEADER_LEN + i]);
   // Reject packets from ourselves (don't process our own transmissions)
   // or where we are the previous hop (loop prevention).
-  return packet.source != localNodeId && packet.previousHop != localNodeId &&
+  return packet.source && packet.previousHop && packet.ttl && packet.source != localNodeId && packet.previousHop != localNodeId &&
          (packet.nextHop == BROADCAST_NODE || packet.nextHop == localNodeId);
 }
 

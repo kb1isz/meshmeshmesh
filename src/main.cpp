@@ -78,20 +78,9 @@ bool loraBackoffActive = false;
 bool touchReady = false;
 bool bleReady = false;
 bool touchWasPressed = false;
-bool blePacketPending = false;
 bool bleScanInProgress = false;
 bool bleTxBusy = false;
-BleLink bleLinks[BLE_LINK_POOL_SIZE];
-uint32_t lastBleLinkServiceAt = 0;
-uint8_t bleLinkCount = 0;
-uint8_t blePacketBuffer[MAX_PACKET_LEN];
-size_t blePacketLength = 0;
-char blePacketPeerAddress[18] = "";
-uint8_t blePacketPeerAddressType = 0;
-bool blePacketHasPeer = false;
-portMUX_TYPE blePacketMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE loraQueueMux = portMUX_INITIALIZER_UNLOCKED;
-portMUX_TYPE bleQueueMux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t lastTouchAt = 0;
 float batteryVoltage = 0.0f;
 uint8_t batteryPercent = 0;
@@ -102,9 +91,9 @@ float *hopChannels = nullptr;      // dynamically allocated from bandwidth
 uint8_t hopCount = 0;
 uint8_t hopSlot = 0;
 bool hoppingSynced = false;
-int32_t hopEpochOffset = 0;
+uint32_t hopEpochOffset = 0;
 uint32_t lastHopSyncAt = 0;
-uint32_t hopIntervalMs = 2000;
+uint32_t hopIntervalMs = HOP_INTERVAL_MS;
 uint8_t hopLastTxSlot = 0xFF;  // slot of last TX (init to invalid)
 uint8_t hopLastRxSlot = 0xFF;  // slot of last RX (init to invalid)
 
@@ -171,17 +160,14 @@ void setup() {
 #endif
   setupRadio();
 
-#if ENABLE_FREQ_HOPPING
-  retuneToFrequency(hopChannels[0]);
-  hoppingBootSync();
-#endif
+  serviceHopping();
 
   // Read battery once at boot for immediate display
   batteryVoltage = readBatteryVoltage();
   batteryPercent = computeBatteryPercent(batteryVoltage);
   lastBatteryReadAt = millis();
 
-  sendHello();
+  serviceBeacon();
 #ifdef BOARD_HELTEC_V3
   addLine("serial message ready");
   appPrintln("Heltec V3 LoRa messenger ready.");
@@ -200,14 +186,14 @@ void loop() {
   serviceTouch();
   serviceBlePacket();
   serviceRadio();
+  serviceHopping();
   serviceLoRaTransmit();
   serviceGroupAcks();
   servicePending();
   serviceRelay();
   serviceBeacon();
-  serviceBleLinks();
+  serviceBleTransmit();
   serviceBleLocation();
-  serviceHopping();
   serviceBattery();
 
   // New feature service calls
@@ -226,7 +212,7 @@ void loop() {
     drawMeshScreen();
   }
 
-  if (millis() - lastStatusAt > 10000 && !hasPendingMessages()) {
+  if (radioOnNetwork() && millis() - lastStatusAt > 10000 && !hasPendingMessages()) {
     lastStatusAt = millis();
     statusLine = "ready " + settingsSummary();
     drawBottom();

@@ -6,6 +6,7 @@ Custom firmware for LilyGO T-Deck and Heltec WiFi LoRa 32 V3 boards with direct 
 
 ## Table of Contents
 
+- [Firmware repair plan](docs/repair-plan.md)
 - [What It Does](#what-it-does)
 - [Features](#features)
   - [Core Chat](#core-chat)
@@ -22,6 +23,7 @@ Custom firmware for LilyGO T-Deck and Heltec WiFi LoRa 32 V3 boards with direct 
   - [GPS Position Sharing](#gps-position-sharing)
   - [Persistent Chat History](#persistent-chat-history)
   - [Battery Monitoring](#battery-monitoring)
+- [Verification and upgrades](#verification-and-upgrades)
 - [Build And Flash](#build-and-flash)
 - [Build Configuration](#build-configuration)
 - [Region Frequency](#region-frequency)
@@ -42,7 +44,7 @@ Custom firmware for LilyGO T-Deck and Heltec WiFi LoRa 32 V3 boards with direct 
 - Suppresses duplicate received messages, so a retry does not show the same text repeatedly.
 - Relays encrypted messages through nearby nodes using TTL-limited flooding.
 - Shows mesh packet, route, node, AODV, and FHSS status on a dedicated dashboard.
-- BLE transport is currently disabled by default so the LoRa path can be stabilized first.
+- BLE discovery and transport are enabled on both standard builds.
 
 This is intentionally peer-to-peer and serverless.
 
@@ -50,10 +52,10 @@ This is intentionally peer-to-peer and serverless.
 
 ### Core Chat
 
-- **Group chat** — broadcast messages to all nodes. Every node receives and displays the message once, then schedules one relay with a random delay to flood the mesh.
+- **Group chat** — broadcast messages to all nodes. Receivers suppress duplicate displays. Relay nodes forward broadcasts with a randomized delay and a hop limit.
 - **Direct chat** — unicast messages to a specific node identified by its 8-hex-digit node ID. The mesh routing layer discovers and maintains routes automatically.
 - **Chat tabs** — switch between Group and Direct chat tabs on the T-Deck screen. The Direct tab cycles through active conversations.
-- **Character counter** — shows typed character count (e.g. `13/43`) in the input field.
+- **Character counter** — shows the typed byte count against the 600-byte message input limit. The compressed size determines whether the message fits.
 - **Message display** — outgoing messages appear in navy bubbles (right-aligned), incoming in maroon bubbles (left-aligned). Messages wider than ~48 characters wrap across multiple rows, rendered bottom-up so the latest content is always visible.
 
 ### Mesh Routing
@@ -70,7 +72,7 @@ The routing layer is an AODV-style low-bandwidth mesh:
 | Route expiry | Entries expire after 5 minutes without refresh. |
 | Route discovery timeout | Gives up after 30 seconds. |
 
-Leaf nodes (see [Node Roles](#node-roles)) update routes but never forward or relay.
+Leaf nodes (see [Node Roles](#node-roles)) process local control traffic and only forward emergencies.
 
 ### Reliability Model
 
@@ -94,9 +96,9 @@ Delivery behavior:
 - Before transmitting, the radio waits a short randomized backoff and runs SX1262 channel activity detection (CCA).
 - If another LoRa preamble is detected, the packet stays queued and retries after a longer randomized backoff (180-900ms).
 - **Group ACK suppression** — Group-chat receivers delay ACKs randomly (120-850ms). Once a node hears another ACK for the same message, it suppresses its own ACK to reduce airtime.
-- The sender retries every `CHAT_ACK_TIMEOUT_MS` (default 2500ms).
+- The normal ACK timeout is 2500 ms per packet. A packet still waiting for a radio slot, BLE write or fallback does not consume additional attempts.
 - The sender gives up after `CHAT_MAX_RETRIES` (default 8 attempts).
-- The receiver sends an ACK even for duplicate packets (to confirm delivery to the sender).
+- Receivers decode local chat and emergency messages before sending an ACK. Valid retries get another ACK without a second display. Direct ACKs must match the expected sender, destination and packet ID. A group ACK confirms acceptance by at least one receiver.
 - Duplicate message ids from the same sender are not shown again (32-slot deduplication buffer).
 
 Tune these in `platformio.ini`:
@@ -111,7 +113,7 @@ Tune these in `platformio.ini`:
 - **AES-256-CTR** encryption using the ESP32 built-in mbedtls library.
 - The encryption key is derived from the user-provided passphrase via **SHA-256**.
 - Wire format (before hex encoding): `[16 bytes nonce][ciphertext...]`
-- Plaintext format before encryption: `[sender name, max 16 chars]\n[message, max 43 chars]` for single-packet messages, or up to 340 message characters when fragmentation is enabled.
+- The firmware compresses `sender name + newline + message` before encryption. The sender name uses at most 16 bytes.
 - The nonce is generated from the ESP32 hardware RNG (`esp_fill_random`).
 - The hex-encoded encrypted payload is placed in the packet body.
 - Both devices must use the same encryption key to read each other's messages.
@@ -120,40 +122,26 @@ Tune these in `platformio.ini`:
 
 ### Message Fragmentation
 
-Messages longer than a single encrypted packet can carry are automatically split across up to 8 fragments:
+The input limit is **600 bytes**. Content and sender name affect compression. A short uppercase message can need multiple packets. An encoded body of up to 152 hex characters fits one DATA packet. Longer bodies use up to eight fragments when `ENABLE_MESSAGE_FRAGMENTATION=1`.
 
-- The full message is encrypted first, then split into binary fragments.
-- Each fragment carries a hex-encoded header (total fragments, fragment index, and base message ID) followed by hex-encoded encrypted data.
-- Each fragment gets its own packet `messageId` for ACK/retry, while the base message ID in the fragment header lets the receiver reassociate them.
-- Fragments are delivered through the normal ACK/retry delivery pipeline.
-- Receiving end collects fragments into assembly slots (up to 4 concurrent assemblies), concatenates them, then decrypts the full payload.
-- Fragment assembly times out after 30 seconds.
-
-Maximum message length: 340 characters.
-
-Fragmentation counters are visible on the mesh dashboard (Frag RX / Assembled / Timeout).
-
-Enabled by default (`-DENABLE_MESSAGE_FRAGMENTATION=1`).
+- Each fragment carries a 12-character hex header with count, zero-based index and little-endian base ID. Up to 140 hex characters follow, for a total envelope limit of 1,120 hex characters including the nonce.
+- One queue entry holds the complete encrypted message. Each packet uses the base ID plus the fragment index. The receiver supports four assemblies and expires them after 30 seconds without progress.
+- An empty ACK confirms a part. The versioned ACK body `F1` confirms successful reassembly and decoding. Only this receipt marks a fragmented message delivered. A partial ACK cannot suppress a pending completion ACK.
+- If the payload exceeds capacity or the queue is full, the device reports the error and retains the submitted line for editing. Use Ctrl+L to clear it. With fragmentation disabled, only single-packet chat fits.
 
 ### Store-and-Forward
 
-Messages that fail delivery after exhausting all retries are automatically promoted to a long-term flash-backed queue:
+The default `ENABLE_STORE_FORWARD=1` build keeps up to 20 direct messages in the `store_fwd` NVS namespace, subject to available space. Failed direct messages enter storage after retries. Direct fragmented sends are saved before their first attempt. Use `/store <text>` after selecting a direct destination to defer a send.
 
-- Failed messages are stored in NVS flash in the `store_fwd` namespace.
-- Up to 20 messages can be stored simultaneously.
-- Stored messages survive device reboot.
-- Retried every 60 seconds, up to 60 retries (~1 hour).
-- **Triggered retry** — when a HELLO or route discovery indicates a previously-unreachable node is back online, stored messages destined for that node are retried immediately.
-- Delivery status is shown in the chat log (e.g. "sfwd delivered: Hello from earlier").
-- Stored message counters appear on the mesh dashboard (S-F).
+A stored record keeps the complete encrypted envelope, packet type, fragment count, destination, base ID and retry count. After reboot the sender starts at part zero. A matching delivery ACK retires the record. If flash writes fail, the device reports the error.
 
-Enabled by default (`-DENABLE_STORE_FORWARD=1`).
+The retry scheduler checks for a route every 60 seconds. HELLOs and route replies can trigger earlier retries. A queued transfer cannot be scheduled twice. After 60 failed rounds the record stays in storage with automatic retries stopped. Legacy records that look like fragments or cannot be decoded are reserved for review and skipped. Separate chat history still stores readable text.
 
 ### Emergency Messages
 
 Priority distress messages with special handling:
 
-- **Bypass the normal queue** — Emergency messages are inserted at the front of the pending queue, displacing the oldest non-emergency message if the queue is full.
+- **Priority** — Emergency broadcasts go to the front of the pending queue. The current transfer finishes first. A full queue or oversized single-packet emergency produces an error and retains the input.
 - **Fast retries** — Retry every 1 second (vs 2.5s for normal messages), up to 20 attempts.
 - **Red styling** — Displayed in bright red (`COLOR_ALERT = 0xF800`) in the chat log with `*** EMERGENCY ***` prefix.
 - **Relay priority** — Emergency messages are forwarded immediately with only a 50ms delay (vs 250-900ms for normal flood relay).
@@ -162,7 +150,7 @@ Priority distress messages with special handling:
 
 Enabled by default (`-DENABLE_EMERGENCY_MSG=1`).
 
-To send: use the `/emergency` slash command or send a PACKET_TYPE_EMERGENCY via serial.
+Use `/emergency <text>` for a custom broadcast or `/sos` for the default text.
 
 ### Node Roles
 
@@ -170,8 +158,8 @@ Battery-saving mode via role-based behavior:
 
 | Role | Behavior |
 |------|----------|
-| **Relay** (default) | Full mesh participation. Forwards data, relays HELLOs, participates in route discovery. |
-| **Leaf** | No forwarding, no relay, no route request handling. Only sends/receives direct messages and HELLOs. Updates routes but never forwards. Still relays emergency messages. |
+| **Relay** (default) | Forwards data and control traffic and participates in route discovery. |
+| **Leaf** | Handles local messages, ACKs, HELLOs and local route requests and replies. Only emergencies are forwarded. |
 
 The role is persisted in flash alongside radio settings. Status is shown on the mesh dashboard.
 
@@ -194,22 +182,24 @@ Epoch-based time-slotted frequency hopping for improved spectrum utilization and
 
 **How it works:**
 
-- A set of channels is computed from the ISM band (902-928 MHz US, configured via `HOP_BAND_MIN_MHZ`/`HOP_BAND_MAX_MHZ`) divided by the configured bandwidth.
+- A set of channels is computed from the ISM band (902-928 MHz US, configured via `HOP_BAND_MIN_MHZ`/`HOP_BAND_MAX_MHZ`) divided by the configured bandwidth. The table holds at most 255 channels. Narrower settings spread those channels across the band.
 - Channels are shuffled using the encryption key as a seed (so all devices with the same key share the same hop sequence).
 - Each device computes the current hop slot from a synchronized network time:
   ```
   networkTime = millis() + hopEpochOffset
-  hopSlot = (networkTime / HOP_INTERVAL_MS) % HOP_COUNT
+  hopSlot = (networkTime / hopIntervalMs) % HOP_COUNT
   ```
 - `hopEpochOffset` aligns each device's local millis() to the network epoch, computed from HELLO beacon sync data.
 - The hop interval is computed dynamically from LoRa airtime: `max(2000ms, 2 × maxPacketAirtime)`.
 
-**Boot sync:** A booting device rendezvouses on channel 0, sending non-authoritative discovery HELLOs and listening for authoritative SYNC HELLO replies from synced devices. Unsynced discovery HELLOs are ignored for time sync, so two joining devices cannot accidentally sync to each other's local boot clocks. If no authoritative SYNC HELLO is heard before `HOP_RENDEZVOUS_TIMEOUT_MS`, the device cold-starts a new epoch on channel 0 and broadcasts an authoritative SYNC HELLO so a fresh network can form.
+Boot, key changes and radio reconfiguration restart discovery on channel zero. The main loop continues servicing input and BLE while the radio sends probes and listens. After 180 seconds without compatible timing, the device starts its own epoch. Busy retunes are retried and the display reports sync only after tuning succeeds.
+
+HELLOs use `name//5S//slot//networkTime//fingerprint` for synchronized timing and `5D` with zero slot and time for discovery. BLE and LoRa use the same radio settings and slot checks. Legacy HELLOs can identify a neighbor but cannot set the clock.
 
 **TX/RX gating:**
 - One TX per slot (prevents flooding a single channel).
 - No TX in the slot following an RX (gives other devices a clean window).
-- Proactive HELLOs on the rendezvous channel ensure booting devices hear at least one HELLO per full cycle.
+- Each synchronized node schedules a brief proactive HELLO on channel zero once per hop cycle, then returns to the current network slot.
 
 **FHSS dashboard display:**
 - SYNCED/NOT SYNCED status
@@ -233,15 +223,15 @@ environments with:
 Set this flag to `0` for a LoRa-only build. In LoRa-only mode the firmware does
 not initialize NimBLE, advertise, scan, or send packets over BLE.
 
-Each device advertises a small encrypted BLE manufacturer beacon. Only the
+The `TDE5` advertisement fits the 31-byte legacy BLE limit. It uses 3 flag bytes, 2 field bytes and 26 manufacturer bytes. Only the
 project marker/version and a nonce seed are plaintext; the shared encryption key
 protects:
 - node id
 - FHSS sync state, slot, and network time
 - radio settings fingerprint used to reject incompatible FHSS sync
-- shortened device name
+- first four bytes of the device name
 
-Every 20 seconds, the device scans briefly for nearby T-Deck beacons. BLE-discovered nodes appear on the mesh dashboard with node id, device name, RSSI, and age.
+Every 20 seconds, the device schedules a 750 ms scan. A single worker reuses a disconnected client for outbound writes. ACKs take queue priority. GATT writes do not require pairing. BLE-discovered nodes appear on the mesh dashboard with node id, device name, RSSI, and age.
 
 BLE-discovered nodes are also added as one-hop routes. Periodic mesh HELLOs are queued to nearby BLE peers after they have been discovered. The firmware exposes a BLE GATT mesh packet characteristic, so nearby nodes can exchange the same packet format used over LoRa:
 - chat DATA
@@ -282,6 +272,23 @@ Enabled by default (`-DENABLE_PERSISTENT_HISTORY=1`).
 - LiPo voltage range: 3.20V (0%) to 4.15V (100%).
 - Displayed in the status bar and on the mesh dashboard.
 - Color-coded: green (>50%), orange (20-50%), red (≤20%).
+
+## Verification and upgrades
+
+Run `python3 tests/run_host.py` with Python 3 and Clang with AddressSanitizer and UndefinedBehaviorSanitizer. The tests exercise production code with simulated peripherals and a byte-preserving crypto adapter. See the [repair checklist](docs/repair-plan.md) for hardware checks.
+
+| PlatformIO environment | Board | Radio | BLE |
+|---|---|---|---|
+| `tdeck` | T-Deck | FHSS | On |
+| `tdeck_fixed` | T-Deck | Fixed | On |
+| `heltec_v3` | Heltec V3 | Fixed | On |
+| `heltec_v3_lora` | Heltec V3 | Fixed | Off |
+
+For cross-board LoRa tests use matching fixed-channel settings and keys. Build the bench variants with `pio run -e tdeck_fixed -e heltec_v3_lora`.
+
+Upgrade a test pair together. First retain the previous board-specific firmware images and back up each test device's NVS partition privately. NVS may contain keys and chat history. Older firmware may ignore the new advertisement and cannot confirm fragmented delivery. New firmware recognizes old `TDE4` beacons for discovery only. Keep all hopping peers on compatible firmware.
+
+The first boot migrates readable legacy messages to version 2 records without deleting legacy keys. For rollback restore the previous firmware and its corresponding NVS backup together. Running old code against migrated storage may replay retired messages. Check the pending queue before resuming normal use.
 
 ## Build And Flash
 
@@ -327,9 +334,9 @@ If upload fails, hold the trackball middle button while plugging in USB to enter
 | Flag | Default | Description |
 |------|---------|-------------|
 | `RADIO_FREQ_MHZ` | `915.0` | Operating frequency in MHz |
-| `CHAT_MAX_RETRIES` | `8` | Maximum ACK retry attempts per message |
+| `CHAT_MAX_RETRIES` | `8` | Maximum attempts per packet |
 | `CHAT_ACK_TIMEOUT_MS` | `2500` | Time between retries (ms) |
-| `ENABLE_BLE_MESH` | `0` | Enable BLE mesh transport |
+| `ENABLE_BLE_MESH` | `1` on both standard builds | Enable BLE mesh transport |
 | `ENABLE_FREQ_HOPPING` | `0` (1 for tdeck) | Enable frequency hopping FHSS |
 | `ENABLE_MESSAGE_FRAGMENTATION` | `1` | Enable long-message fragmentation |
 | `ENABLE_STORE_FORWARD` | `1` | Enable flash-backed message queue |
@@ -392,7 +399,7 @@ Type a command into the message input or serial monitor and press Enter:
 | Command | Description |
 |---------|-------------|
 | `/id` | Print full identity: eFuse MAC, mesh node ID, default name, saved name |
-| `/settings` | Show current radio settings summary |
+| `/settings` | Show radio settings, free heap, BLE counters and the client count when idle |
 | `/freq <MHz>` | Set frequency (e.g. `/freq 915.0`) |
 | `/bw <kHz>` | Set bandwidth (e.g. `/bw 125`) |
 | `/sf <value>` | Set spreading factor (5-12) |
@@ -400,16 +407,20 @@ Type a command into the message input or serial monitor and press Enter:
 | `/pwr <dBm>` | Set TX power (-9 to 22) |
 | `/name <text>` | Set device name (up to 16 chars) |
 | `/key <text>` | Set encryption key (up to 32 chars) |
-| `/defaults` | Reset all settings to defaults |
+| `/defaults` | Reset radio settings to defaults |
 | `/to all` | Return to broadcast/group mode |
 | `/to <node-id>` | Select unicast destination, start route discovery if needed |
 | `/discover <node-id>` | Force route discovery for a specific node |
 | `/routes` | Show current route table |
 | `/frag <message>` | Force fragmented delivery for a long message |
 | `/emergency <message>` | Send an emergency priority message |
-| `/send <message>` | Send a chat message (UART0 serial only) |
+| `/sos` | Send the default emergency text |
+| `/store <message>` | Store a direct message for later delivery |
+| `/contacts` | List known contacts |
+| `/history` | Save chat history now |
+| `/send <message>` | Send chat text, including from the command-only UART0 console |
 | `/role relay` | Set node role to relay (full mesh participation) |
-| `/role leaf` | Set node role to leaf (battery saving, no forwarding) |
+| `/role leaf` | Set leaf role with emergency forwarding |
 | `/help` | Show available commands |
 
 Use `/id` on each board when checking identity collisions. It prints the full eFuse MAC, derived mesh node id, generated default name, and the name currently saved in flash. The mesh node id is derived from the full eFuse MAC using SplitMix64, not just the low 32 bits.
@@ -433,7 +444,7 @@ Use the serial monitor at `115200` baud for chat and configuration. On USB CDC s
 ## Wire Packet Format
 
 ```
-Byte layout (MAX_PACKET_LEN = 180 bytes total):
+Byte layout (N = bodyLen, total length = 28 + N, maximum 180 bytes)
 
 Offset  Size  Field          Description
 ------  ----  -----          -----------
@@ -449,7 +460,7 @@ Offset  Size  Field          Description
  18      4     nextHop        32-bit LE next-hop node ID
  22      4     previousHop    32-bit LE previous-hop node ID
  26    var     body           Payload (bodyLen bytes)
- 178     2     crc16          CRC-16/CCITT over header + body
+ 26+N    2     crc16          CRC-16/CCITT over header + body
 ```
 
 Packet types:

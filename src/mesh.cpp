@@ -66,6 +66,7 @@ void scheduleLoRaBackoff(uint32_t minMs, uint32_t maxMs) {
 // slot we stay silent to give other devices (especially booters) a clean window.
 #if ENABLE_FREQ_HOPPING
 static bool hopTxAllowed() {
+  if (!hopCount) return false;
   // Rule 1: no TX if we already transmitted this slot
   if (hopSlot == hopLastTxSlot) return false;
   // Rule 2: no TX if we received a valid packet in the previous slot
@@ -111,7 +112,7 @@ bool startLoRaJob(const LoRaTxJob &job) {
 void serviceLoRaTransmit() {
   if (!radioStarted) return;
   if (!radioTransmitting) {
-    if (radioPacketReceived) return;
+    if (radioPacketReceived || !radioOnNetwork()) return;
     if (loraQueueCount == 0) { loraBackoffActive = false; return; }
     if (!loraBackoffActive) {
       portENTER_CRITICAL(&loraQueueMux);
@@ -123,24 +124,25 @@ void serviceLoRaTransmit() {
       return;
     }
     if (timeBefore(loraClearChannelAt)) return;
-    if (!loraClearToSend()) return;
+
 #if ENABLE_FREQ_HOPPING
     // One TX per slot, and no TX in the slot after an RX.
     if (!hopTxAllowed()) return;
 #endif
+    if (!loraClearToSend()) return;
     LoRaTxJob next;
     if (dequeueLoRaPacket(next)) startLoRaJob(next);
     return;
   }
   if (!loraTx.active) { radioTransmitting = false; return; }
-  const bool timedOut = millis() - loraTx.startedAt > LORA_TX_TIMEOUT_MS;
+  const bool timedOut = millis() - loraTx.startedAt > max(LORA_TX_TIMEOUT_MS, hopIntervalMs / 2 + 500u);
   if (!radioPacketReceived && !timedOut) return;
   radioPacketReceived = false;
   const int state = radio.finishTransmit();
   radioTransmitting = false;
   if (state == RADIOLIB_ERR_NONE && !timedOut) { noteTx(loraTx.type); statusLine = "LoRa sent";
 #if ENABLE_FREQ_HOPPING
-    hopLastTxSlot = hopSlot;
+    if (loraTx.trackSlot) hopLastTxSlot = hopSlot;
 #endif
   }
   else statusLine = timedOut ? "LoRa tx timeout" : "LoRa tx failed: " + String(state);
@@ -157,7 +159,8 @@ void serviceRadio() {
     const size_t packetLen = radio.getPacketLength();
     // Skip false ISR triggers (noise at ~-111 RSSI) that cause readData()
     // to return ERR_NONE but getPacketLength() returns 0.
-    if (packetLen == 0) {
+    if (packetLen == 0 || packetLen > sizeof(buffer)) {
+      radio.startReceive();
       return;
     }
     Packet packet;
@@ -165,7 +168,7 @@ void serviceRadio() {
     if (decoded) {
       noteRx(packet.type);
       packet.rssi = static_cast<int16_t>(radio.getRSSI());
-      handleIncoming(packet);
+      handleIncoming(packet, (radio.getTimeOnAir(packetLen) + 999) / 1000);
 #if ENABLE_FREQ_HOPPING
       // Track the slot where we received a valid packet.
       // If we RX in slot N, we skip TX in slot N+1 to give other
@@ -180,11 +183,12 @@ void serviceRadio() {
 bool transmitPacketFrom(uint8_t type, uint32_t source, uint32_t destination, uint32_t messageId, uint8_t ttl, uint32_t nextHop, const String &body) {
   uint8_t encoded[MAX_PACKET_LEN];
   const size_t len = encodePacket(type, source, destination, messageId, ttl, nextHop, body, encoded);
+  if (!len) { statusLine = "packet too large"; return false; }
   bool sentBle = false;
   if (nextHop != BROADCAST_NODE) {
     BleNode bleNode;
     const bool bleReachable = findBleNode(nextHop, bleNode);
-    if (bleReachable) sentBle = enqueueBlePacket(nextHop, encoded, len, type);
+    if (bleReachable) sentBle = enqueueBlePacket(nextHop, encoded, len, type, true);
     if (sentBle) return true;
     if (bleReachable) statusLine = "BLE busy; queued LoRa";
   }
@@ -192,7 +196,9 @@ bool transmitPacketFrom(uint8_t type, uint32_t source, uint32_t destination, uin
     sentBle = hasBleTargets() && enqueueBlePacket(BROADCAST_NODE, encoded, len, type);
     if (sentBle && type == PACKET_TYPE_DATA) statusLine = "queued BLE + LoRa";
   }
-  if (!radioStarted) return sentBle;
+  // A packet received just before a slot transition still needs an ACK.
+  // serviceLoRaTransmit waits for the retune before starting a queued job.
+  if (!radioStarted || (ENABLE_FREQ_HOPPING && !hoppingSynced)) return sentBle;
   return enqueueLoRaPacket(encoded, len, type) || sentBle;
 }
 
@@ -200,142 +206,96 @@ bool transmitPacket(uint8_t type, uint32_t destination, uint32_t messageId, uint
   return transmitPacketFrom(type, localNodeId, destination, messageId, ttl, nextHop, body);
 }
 
-void sendAck(const Packet &packet) {
-#if ENABLE_BLE_MESH
-  BleNode bleNode;
-  if (findBleNode(packet.source, bleNode)) {
-    uint8_t ackPacket[MAX_PACKET_LEN];
-    const size_t len = encodePacket(PACKET_TYPE_ACK, localNodeId, packet.source, packet.messageId, MESH_DEFAULT_TTL, BROADCAST_NODE, "", ackPacket);
-    if (sendBlePacketToBlocking(packet.source, ackPacket, len)) return;
-  }
-#endif
+// Route replies through the same priority queues as all other traffic.
+void sendAck(const Packet &packet, bool complete) {
   RouteEntry route;
   const uint32_t nextHop = findRoute(packet.source, route) ? route.nextHop : packet.previousHop;
-  transmitPacket(PACKET_TYPE_ACK, packet.source, packet.messageId, MESH_DEFAULT_TTL, nextHop, "");
+  if (!transmitPacket(PACKET_TYPE_ACK, packet.source, packet.messageId, MESH_DEFAULT_TTL,
+                      nextHop, complete ? "F1" : "")) statusLine = "ACK queue full";
 }
 
-// HELLO beacon carries hop sync state for epoch-based FHSS.
-// Synced format:    "Name//S//slot//nt" — authoritative sync source.
-// Discovery format: "Name//D//slot//0"  — unsynced boot probe; never sync from it.
-// The explicit state prevents two unsynced booting devices from accepting each
-// other's local millis() as network time.
-static String helloBody(bool authoritativeSync) {
-#if ENABLE_FREQ_HOPPING
-  const char *state = authoritativeSync ? "S" : "D";
-  const int32_t networkTime = authoritativeSync ? static_cast<int32_t>(hopNetworkTime()) : 0;
-  return deviceName.substring(0, 10) + "//" + state + "//" + String(hopSlot) + "//" + String(networkTime);
-#else
-  return deviceName.substring(0, 10) + "//S//" + String(hopSlot) + "//" + String(static_cast<int32_t>(hopNetworkTime()));
-#endif
+// Versioned sync suffix. Use the epoch slot, even during a channel-zero visit.
+static String helloBody(bool authoritative) {
+  const bool synced = ENABLE_FREQ_HOPPING && authoritative && hoppingSynced;
+  const uint32_t nt = synced ? hopNetworkTime() : 0;
+  String name = deviceName.substring(0, 10);
+  name.replace("/", "_");
+  return name + (synced ? "//5S//" : "//5D//") + String(hopNetworkSlot(nt)) +
+         "//" + String(nt) + "//" + String(radioSettingsFingerprint());
 }
 
-// Queue a HELLO beacon for nearby BLE peers discovered by advertisement scans.
-// Persistent BLE links are disabled for stability, so HELLO uses the same
-// on-demand BLE transmit queue as chat, ACK, and route packets.
-void queueBleHelloBroadcast(bool authoritativeSync) {
-#if ENABLE_BLE_MESH
-  String body = helloBody(authoritativeSync);
-  uint8_t encoded[MAX_PACKET_LEN];
-  const size_t len = encodePacket(PACKET_TYPE_HELLO, localNodeId, BROADCAST_NODE,
-                                   esp_random(), 1, BROADCAST_NODE, body, encoded);
-  if (len == 0) return;
-  if (hasBleTargets()) {
-    enqueueBlePacket(BROADCAST_NODE, encoded, len, PACKET_TYPE_HELLO);
-  }
-#else
-  (void)0;  // No-op when BLE mesh is disabled
-#endif
+// Construct timing data only when a transport is ready to start the send.
+size_t encodeHello(bool authoritative, uint8_t *out) {
+  return encodePacket(PACKET_TYPE_HELLO, localNodeId, BROADCAST_NODE, esp_random(), 1,
+                      BROADCAST_NODE, helloBody(authoritative), out);
 }
 
-void queueBleHelloTo(uint32_t target, bool authoritativeSync) {
-#if ENABLE_BLE_MESH
-  if (target == BROADCAST_NODE || target == localNodeId) return;
-  String body = helloBody(authoritativeSync);
-  uint8_t encoded[MAX_PACKET_LEN];
-  const size_t len = encodePacket(PACKET_TYPE_HELLO, localNodeId, BROADCAST_NODE,
-                                   esp_random(), 1, BROADCAST_NODE, body, encoded);
-  if (len == 0) return;
-  enqueueBlePacket(target, encoded, len, PACKET_TYPE_HELLO);
-#else
-  (void)target;
-  (void)authoritativeSync;
-#endif
+// A queued BLE HELLO is regenerated when dispatched to the client worker.
+void queueBleHelloTo(uint32_t target, bool authoritative) {
+  if (!ENABLE_BLE_MESH || target == localNodeId || !hasBleTargets()) return;
+  uint8_t bytes[MAX_PACKET_LEN];
+  const size_t len = encodeHello(authoritative, bytes);
+  if (len) enqueueBlePacket(target, bytes, len, PACKET_TYPE_HELLO);
 }
 
-void sendHello() {
-#if ENABLE_FREQ_HOPPING
-  // When hopping, use immediate TX so the HELLO carries the correct
-  // frequency and network-time for the current slot. Queued TX (via
-  // transmitPacket) would encode stale data by the time CCA backoff
-  // completes and serviceHopping() may have already changed frequencies.
-  sendHelloImmediate(true, hoppingSynced);
-#else
-  String body = helloBody(true);
-  transmitPacket(PACKET_TYPE_HELLO, BROADCAST_NODE, esp_random(), 1, BROADCAST_NODE, body);
-  aodvLine = "HELLO sent";
-#endif
-  // Also push HELLO over BLE-discovered peers.
-  queueBleHelloBroadcast(hoppingSynced);
+void queueBleHelloBroadcast(bool authoritative) {
+  queueBleHelloTo(BROADCAST_NODE, authoritative);
+}
+
+// Start an asynchronous HELLO. serviceLoRaTransmit owns the IRQ and timeout.
+bool sendHelloImmediate(bool trackSlot, bool authoritative) {
+  if (!radioStarted || radioTransmitting || radioPacketReceived) return false;
+  LoRaTxJob job;
+  job.active = true;
+  job.type = PACKET_TYPE_HELLO;
+  job.trackSlot = trackSlot;
+  job.len = encodeHello(authoritative, job.encoded);
+  if (!job.len || !startLoRaJob(job)) return false;
   lastHelloAt = millis();
-}
-
-// Send a HELLO reply immediately via direct TX, bypassing the queue and CCA.
-// This is critical for frequency hopping: the reply must go out NOW on the
-// current frequency before serviceHopping() changes it. The normal sendHello()
-// uses transmitPacket() which enqueues and may have 25-900ms backoff.
-// If trackSlot is true (default), hopLastTxSlot is updated so the one-TX-per-slot
-// gate applies. Set trackSlot=false for the proactive rendezvous HELLO to avoid
-// blocking data/ACK TX in the same slot.
-// `authoritativeSync` controls whether the HELLO may be used as an FHSS sync
-// source. Unsynced boot probes must pass false.
-// Returns true if the HELLO was actually sent, false if the radio was busy.
-bool sendHelloImmediate(bool trackSlot, bool authoritativeSync) {
-  if (!radioStarted || radioTransmitting) return false;
-  String body = helloBody(authoritativeSync);
-  uint8_t enc[MAX_PACKET_LEN];
-  const size_t len = encodePacket(PACKET_TYPE_HELLO, localNodeId, BROADCAST_NODE,
-                                   esp_random(), 1, BROADCAST_NODE, body, enc);
-  if (len == 0) return false;
-  radioPacketReceived = false;
-  const int txState = radio.startTransmit(enc, len);
-  if (txState != RADIOLIB_ERR_NONE) {
-    radio.startReceive();
-    statusLine = "HELLO tx failed: " + String(txState);
-    return false;
-  }
-  const uint32_t txStartedAt = millis();
-#if ENABLE_FREQ_HOPPING
-  const uint32_t txTimeoutMs = max(static_cast<uint32_t>(500), (hopIntervalMs / 2) + 250);
-#else
-  const uint32_t txTimeoutMs = LORA_TX_TIMEOUT_MS;
-#endif
-  while (!radioPacketReceived && millis() - txStartedAt < txTimeoutMs) delay(1);
-  const bool timedOut = millis() - txStartedAt >= txTimeoutMs;
-  const int finishState = radio.finishTransmit();
-  radioTransmitting = false; loraTx.active = false;
-  radio.startReceive();
-  if (timedOut || finishState != RADIOLIB_ERR_NONE) {
-    statusLine = timedOut ? "HELLO tx timeout" : "HELLO tx failed: " + String(finishState);
-    return false;
-  }
-  aodvLine = "HELLO immediate";
-  noteTx(PACKET_TYPE_HELLO);
-  lastHelloAt = millis();
-#if ENABLE_FREQ_HOPPING
-  if (trackSlot) {
-    hopLastTxSlot = hopSlot;
-  }
-#endif
   return true;
 }
 
+static bool replyPending = false;
+static uint32_t replyDue, lastReplyAt;
+
+// Invalidate old reply timers when the network changes.
+void resetHelloSchedule() {
+  replyPending = false;
+  lastReplyAt = millis() - hopIntervalMs;
+  lastHelloAt = millis() - HELLO_INTERVAL_MS;
+}
+
+// A discovery probe can schedule one staggered reply per interval.
+static void scheduleHelloReply(uint32_t peer) {
+  const uint32_t now = millis();
+  if (!hoppingSynced || replyPending || now - lastReplyAt < hopIntervalMs) return;
+  const uint32_t spread = 50 + (localNodeId % 17) * 65 + random(0, 31);
+  replyDue = now + min(hopIntervalMs / 2, spread);
+  replyPending = true;
+  BleNode node;
+  if (findBleNode(peer, node)) queueBleHelloTo(peer, true);
+}
+
+// Keep the loop responsive during backoff, discovery and transmit.
 void serviceBeacon() {
-  if (millis() - lastHelloAt > HELLO_INTERVAL_MS) sendHello();
+  if (!radioOnNetwork()) return;
+  if (replyPending && !timeBefore(replyDue)) {
+    if (sendHelloImmediate(true, true)) {
+      lastReplyAt = millis();
+      replyPending = false;
+    }
+    return;
+  }
+  if (millis() - lastHelloAt >= HELLO_INTERVAL_MS && sendHelloImmediate(true, hoppingSynced))
+    queueBleHelloBroadcast(hoppingSynced);
 }
 
 void sendRouteRequest(uint32_t target) {
   if (target == BROADCAST_NODE) return;
-  transmitPacket(PACKET_TYPE_RREQ, target, esp_random(), MESH_DEFAULT_TTL + 1, BROADCAST_NODE, "");
+  if (!transmitPacket(PACKET_TYPE_RREQ, target, esp_random(), MESH_DEFAULT_TTL + 1, BROADCAST_NODE, "")) {
+    statusLine = "route request deferred";
+    return;
+  }
   lastRouteDiscoveryAt = millis();
   if (routeDiscoveryStartedAt == 0) routeDiscoveryStartedAt = lastRouteDiscoveryAt;
   statusLine = "discover " + nodeIdHex(target).substring(4);
@@ -346,7 +306,7 @@ void sendRouteRequest(uint32_t target) {
 void sendRouteReply(uint32_t target, uint32_t requestId) {
   RouteEntry route;
   if (findRoute(target, route)) {
-    transmitPacket(PACKET_TYPE_RREP, target, requestId, MESH_DEFAULT_TTL + 1, route.nextHop, "");
+    if (!transmitPacket(PACKET_TYPE_RREP, target, requestId, MESH_DEFAULT_TTL + 1, route.nextHop, "")) return;
     aodvLine = "RREP to " + nodeIdHex(target).substring(4);
   }
 }
@@ -361,11 +321,12 @@ void queueRelay(const Packet &packet) {
   relay.ttl = packet.ttl - 1;
   relay.body = packet.body;
   relay.isEmergency = packet.type == PACKET_TYPE_EMERGENCY;
-  relay.dueAt = millis() + random(250, 900);
+  relay.dueAt = millis() + (relay.isEmergency ? 50 : random(250, 900));
 }
 
 void serviceRelay() {
   if (!relay.active || timeBefore(relay.dueAt)) return;
+  if (!relay.isEmergency && getNodeRole() == NodeRole::Leaf) { relay.active = false; return; }
   if (transmitPacketFrom(relay.type, relay.source, relay.destination, relay.messageId, relay.ttl, BROADCAST_NODE, relay.body)) {
     packetStats.forwarded++;
     statusLine = relay.isEmergency ? "emergency relay" : "relayed ttl " + String(relay.ttl);
@@ -393,196 +354,132 @@ void forwardUnicast(const Packet &packet) {
   }
 }
 
-bool hasHeardGroupAck(uint32_t dataSource, uint32_t messageId) {
-  const uint32_t now = millis();
-  for (const auto &entry : heardAcks)
-    if (entry.active && entry.dataSource == dataSource && entry.messageId == messageId && now - entry.lastSeenAt < GROUP_ACK_SEEN_TTL_MS)
-      return true;
-  return false;
-}
-
-void cancelGroupAck(uint32_t dataSource, uint32_t messageId) {
+// Suppress replies only during the current backoff window. A later duplicate
+// is a new request for an ACK. Part acknowledgments never suppress completion.
+static void noteGroupAckHeard(const Packet &ack) {
+  const bool complete = ack.body == "F1";
   for (auto &job : groupAckJobs)
-    if (job.active && job.dataSource == dataSource && job.messageId == messageId) job.active = false;
+    if (job.active && job.dataSource == ack.destination && job.messageId == ack.messageId &&
+        (complete || !job.complete)) job.active = false;
+  auto &heard = heardAcks[heardAckNext++ % 32];
+  heard.active = true;
+  heard.complete = complete;
+  heard.dataSource = ack.destination;
+  heard.messageId = ack.messageId;
+  heard.lastSeenAt = millis();
 }
 
-void noteGroupAckHeard(uint32_t dataSource, uint32_t messageId) {
-  if (dataSource == 0 || messageId == 0) return;
+void scheduleGroupAck(const Packet &packet, bool complete) {
   const uint32_t now = millis();
-  for (auto &entry : heardAcks) {
-    if (entry.active && entry.dataSource == dataSource && entry.messageId == messageId) {
-      entry.lastSeenAt = now; cancelGroupAck(dataSource, messageId); return;
-    }
-  }
-  heardAcks[heardAckNext].active = true;
-  heardAcks[heardAckNext].dataSource = dataSource;
-  heardAcks[heardAckNext].messageId = messageId;
-  heardAcks[heardAckNext].lastSeenAt = now;
-  heardAckNext = static_cast<uint8_t>((heardAckNext + 1) % 32);
-  cancelGroupAck(dataSource, messageId);
-}
-
-void scheduleGroupAck(const Packet &packet) {
-  const uint32_t now = millis();
-  for (const auto &entry : heardAcks) {
-    if (entry.active && entry.dataSource == packet.source
-        && entry.messageId == packet.messageId
-        && now - entry.lastSeenAt < 2000) { return; }
-  }
+  for (const auto &heard : heardAcks)
+    if (heard.active && heard.dataSource == packet.source && heard.messageId == packet.messageId &&
+        (heard.complete || !complete) && now - heard.lastSeenAt < GROUP_ACK_DELAY_MAX_MS) return;
   GroupAckJob *slot = nullptr;
   for (auto &job : groupAckJobs) {
-    if (job.active && job.dataSource == packet.source && job.messageId == packet.messageId) return;
-    if (!job.active && slot == nullptr) slot = &job;
+    if (job.active && job.dataSource == packet.source && job.messageId == packet.messageId) {
+      job.complete |= complete;
+      return;
+    }
+    if (!job.active && !slot) slot = &job;
   }
-  if (slot == nullptr) slot = &groupAckJobs[0];
+  if (!slot) { statusLine = "group ACK queue full"; return; }
   slot->active = true;
+  slot->complete = complete;
   slot->dataSource = packet.source;
   slot->messageId = packet.messageId;
   slot->dueAt = now + random(GROUP_ACK_DELAY_MIN_MS, GROUP_ACK_DELAY_MAX_MS + 1);
 }
 
-void sendGroupAck(uint32_t dataSource, uint32_t messageId) {
-  noteGroupAckHeard(dataSource, messageId);
-  transmitPacket(PACKET_TYPE_ACK, dataSource, messageId, MESH_DEFAULT_TTL, BROADCAST_NODE, "");
-}
-
 void serviceGroupAcks() {
   for (auto &job : groupAckJobs) {
     if (!job.active || timeBefore(job.dueAt)) continue;
-    const uint32_t dataSource = job.dataSource;
-    const uint32_t messageId = job.messageId;
     job.active = false;
-    if (!hasHeardGroupAck(dataSource, messageId)) sendGroupAck(dataSource, messageId);
+    if (!transmitPacket(PACKET_TYPE_ACK, job.dataSource, job.messageId, MESH_DEFAULT_TTL,
+                        BROADCAST_NODE, job.complete ? "F1" : "")) statusLine = "ACK queue full";
   }
 }
 
+// A pending entry holds the full envelope, including all unsent fragments.
 bool enqueuePendingMessage(const PendingMessage &msg) {
   if (pendingQueueCount >= TX_QUEUE_DEPTH) return false;
-  pendingQueue[pendingQueueTail] = msg;
-  pendingQueueTail = (pendingQueueTail + 1) % TX_QUEUE_DEPTH;
-  pendingQueueCount++;
+  const uint8_t slot = msg.isEmergency ?
+      (pendingQueueHead + TX_QUEUE_DEPTH - 1) % TX_QUEUE_DEPTH : pendingQueueTail;
+  pendingQueue[slot] = msg;
+  if (pendingQueue[slot].body != msg.body) return false;
+  if (msg.isEmergency) pendingQueueHead = slot;
+  else pendingQueueTail = (pendingQueueTail + 1) % TX_QUEUE_DEPTH;
+  ++pendingQueueCount;
   return true;
 }
 
 bool dequeuePendingMessage(PendingMessage &msg) {
   if (pendingQueueCount == 0) return false;
-  msg = pendingQueue[pendingQueueHead];
+  msg = std::move(pendingQueue[pendingQueueHead]);
   pendingQueue[pendingQueueHead] = PendingMessage();
   pendingQueueHead = (pendingQueueHead + 1) % TX_QUEUE_DEPTH;
   pendingQueueCount--;
   return true;
 }
 
-void queueOutgoing(String body) {
-  body.trim();
-  if (body.length() == 0) return;
-  if (ENABLE_MESSAGE_FRAGMENTATION && body.length() > MAX_CHAT_TEXT_LEN) {
-    uint32_t destination = BROADCAST_NODE;
-    if (chatTab == ChatTab::Direct) {
-      if (selectedDirectNode == 0) selectDirectChat(firstDirectNode());
-      if (selectedDirectNode == 0) { statusLine = "no direct node"; drawBottom(); return; }
-      destination = selectedDirectNode;
-      selectedDestination = selectedDirectNode;
-    } else {
-      selectedDestination = BROADCAST_NODE;
-    }
-    if (!sendFragmented(body, destination, destination)) return;
-    if (destination == BROADCAST_NODE) {
-      addGroupEntry("me [frag]: " + body.substring(0, MAX_LONG_CHAT_TEXT_LEN), COLOR_ORANGE, 0, true, false);
-#ifdef BOARD_HELTEC_V3
-      appPrintln("me [frag all]: " + body.substring(0, MAX_LONG_CHAT_TEXT_LEN));
-#endif
-    } else {
-      addDirectEntry(destination, nodeDisplayName(destination),
-                     "me [frag ...]: " + body.substring(0, MAX_LONG_CHAT_TEXT_LEN),
-                     YELLOW, 0, true, false);
-#ifdef BOARD_HELTEC_V3
-      appPrintln("me [frag " + nodeIdHex(destination).substring(4) + "]: " + body.substring(0, MAX_LONG_CHAT_TEXT_LEN));
-#endif
-    }
+// A packet may wait longer than the nominal ACK timeout for a free slot,
+// a BLE worker or a fallback. Do not create a backlog of its own retries.
+static bool awaitingTransport(uint32_t id, uint8_t type) {
+  auto matches = [id, type](const LoRaTxJob &job) {
+    return job.active && job.type == type && readU32(job.encoded, 4) == localNodeId &&
+           readU32(job.encoded, 12) == id;
+  };
+  if (matches(loraTx)) return true;
+  for (const auto &job : loraQueue) if (matches(job)) return true;
+  return awaitingBleTransport(id, type);
+}
+
+// Count retries per wire packet. Never burn through the retry budget while
+// the radio is parked on the discovery channel or a route is being sought.
+void servicePending() {
+  if (!pending.active) {
+    if (!dequeuePendingMessage(pending)) return;
+    routeDiscoveryStartedAt = 0;
+  }
+  const uint32_t now = millis();
+  const uint32_t timeout = pending.isEmergency ? EMERGENCY_ACK_TIMEOUT_MS : CHAT_ACK_TIMEOUT_MS;
+  const uint8_t limit = pending.isEmergency ? EMERGENCY_MAX_RETRIES : CHAT_MAX_RETRIES;
+  const uint8_t type = pending.isEmergency ? PACKET_TYPE_EMERGENCY :
+                       pending.fragmentCount ? PACKET_TYPE_FRAGMENT : PACKET_TYPE_DATA;
+  if (pending.attempts && awaitingTransport(pending.messageId + pending.fragmentIndex, type)) {
+    pending.lastSentAt = now;
+    return;
+  }
+  if (pending.attempts && now - pending.lastSentAt < timeout) return;
+  if (pending.attempts >= limit ||
+      (routeDiscoveryStartedAt && now - routeDiscoveryStartedAt >= ROUTE_DISCOVERY_TIMEOUT_MS)) {
+    statusLine = "delivery failed";
+    markMessageFailed(pending.messageId);
+    finishStoredMessage(false);
+    pending.active = false;
+    routeDiscoveryStartedAt = 0;
     drawUi();
     return;
   }
-  PendingMessage message;
-  message.active = true;
-  if (chatTab == ChatTab::Direct) {
-    if (selectedDirectNode == 0) selectDirectChat(firstDirectNode());
-    if (selectedDirectNode == 0) { statusLine = "no direct node"; drawBottom(); return; }
-    selectedDestination = selectedDirectNode;
-  } else { selectedDestination = BROADCAST_NODE; }
-  message.destination = selectedDestination;
-  message.conversation = selectedDestination;
-  BleNode bleNode;
-  message.prefersBle = message.destination != BROADCAST_NODE && findBleNode(message.destination, bleNode);
-  message.messageId = nextMessageId++;
-  const String displayBody = body.substring(0, MAX_CHAT_TEXT_LEN);
-  message.body = encryptedPayloadFor(displayBody);
-  if (message.body.length() == 0) { statusLine = "encryption failed"; drawBottom(); return; }
-  if (!enqueuePendingMessage(message)) { statusLine = "message queue full"; drawBottom(); return; }
-  if (message.conversation == BROADCAST_NODE) {
-    addGroupEntry("me [all]: " + displayBody, COLOR_ORANGE, message.messageId, true, false);
-#ifdef BOARD_HELTEC_V3
-    appPrintln("me [all]: " + displayBody);
-#endif
-  } else {
-    const String transport = message.prefersBle ? "BLE" : "LoRa";
-    addDirectEntry(message.conversation, nodeDisplayName(message.conversation),
-                   "me [" + transport + " ...]: " + displayBody,
-                   message.prefersBle ? CYAN : YELLOW, message.messageId, true, false);
-#ifdef BOARD_HELTEC_V3
-    appPrintln("me [" + nodeIdHex(message.conversation).substring(4) + "]: " + displayBody);
-#endif
-  }
-  statusLine = pending.active ? "queued msg " + String(pendingQueueCount) + "/" + String(TX_QUEUE_DEPTH) : "queued msg";
-  drawUi();
-}
-
-void servicePending() {
-  if (!pending.active) { if (!dequeuePendingMessage(pending)) return; routeDiscoveryStartedAt = 0; }
-  const uint32_t now = millis();
-  const uint32_t ackTimeoutMs = pending.isEmergency ? EMERGENCY_ACK_TIMEOUT_MS : CHAT_ACK_TIMEOUT_MS;
-  const uint8_t maxRetries = pending.isEmergency ? EMERGENCY_MAX_RETRIES : CHAT_MAX_RETRIES;
-  if (pending.attempts > 0 && now - pending.lastSentAt < ackTimeoutMs) return;
-  if (pending.attempts >= maxRetries) {
-    statusLine = "delivery failed";
-    markMessageFailed(pending.messageId);
-    // Auto-promote to long-term store for non-broadcast messages
-    // (skip if this already is a stored message — it stays in the store)
-    if (pending.storedSlotIndex == 0xFF) {
-      promotePendingToStored();
-    }
-    pending.active = false; routeDiscoveryStartedAt = 0; drawUi();
-    return;
-  }
-  pending.attempts++; pending.lastSentAt = now;
   RouteEntry route;
   uint32_t nextHop = BROADCAST_NODE;
-  if (pending.destination != BROADCAST_NODE) {
+  if (pending.destination) {
     if (!findRoute(pending.destination, route)) {
-      if (routeDiscoveryStartedAt > 0 && now - routeDiscoveryStartedAt > ROUTE_DISCOVERY_TIMEOUT_MS) {
-        statusLine = "route discovery failed";
-        markMessageFailed(pending.messageId);
-        // Don't promote stored messages again — they stay in the store for next HELLO/route event
-        if (pending.storedSlotIndex == 0xFF) {
-          promotePendingToStored();
-        }
-        pending.active = false; routeDiscoveryStartedAt = 0; drawUi();
-        return;
-      }
-      if (now - lastRouteDiscoveryAt > ROUTE_DISCOVERY_INTERVAL_MS) sendRouteRequest(pending.destination);
-      else { statusLine = "waiting route"; drawBottom(); }
-      pending.attempts--; return;
+      if (!radioOnNetwork() && !hasBleTargets()) return;
+      if (now - lastRouteDiscoveryAt >= ROUTE_DISCOVERY_INTERVAL_MS) sendRouteRequest(pending.destination);
+      return;
     }
-    routeDiscoveryStartedAt = 0; nextHop = route.nextHop;
+    routeDiscoveryStartedAt = 0;
+    nextHop = route.nextHop;
   }
-  BleNode bleNode;
-  const bool useBle = nextHop != BROADCAST_NODE && findBleNode(nextHop, bleNode);
-  if (pending.destination != BROADCAST_NODE) updateMessageTransport(pending.messageId, useBle);
-  const uint8_t packetType = pending.isEmergency ? PACKET_TYPE_EMERGENCY :
-                             (pending.fragmentCount > 0 ? PACKET_TYPE_FRAGMENT : PACKET_TYPE_DATA);
-  statusLine = pending.isEmergency ? "SOS try " + String(pending.attempts) + "/" + String(maxRetries) :
-               "sending try " + String(pending.attempts) + "/" + String(maxRetries);
-  transmitPacket(packetType, pending.destination, pending.messageId, MESH_DEFAULT_TTL, nextHop, pending.body);
+  BleNode peer;
+  const bool useBle = nextHop ? findBleNode(nextHop, peer) : hasBleTargets();
+  if (!radioOnNetwork() && !useBle) return;
+  const String body = currentWireBody(pending);
+  if (!body.length() || !transmitPacket(type, pending.destination,
+       pending.messageId + pending.fragmentIndex, MESH_DEFAULT_TTL, nextHop, body)) return;
+  ++pending.attempts;
+  pending.lastSentAt = now;
+  if (pending.destination) updateMessageTransport(pending.messageId, useBle);
   drawUi();
 }
 
@@ -616,176 +513,127 @@ void handleRouteReply(const Packet &packet) {
   forwardRouteReply(packet);
 }
 
-// Extract authoritative hop sync data from a HELLO beacon body.
-// Current FHSS format is "Name//S//slot//networkTime" for sync sources and
-// "Name//D//slot//0" for unsynced discovery probes.
-// Calls applyHopSync() to compute hopEpochOffset and align the slot clock.
-//
-// IMPORTANT: When already synced, we only reply with our own HELLO so booting
-// devices can sync to us. We do NOT apply the remote's sync data — a booting
-// device's slot/millis are uncalibrated and would corrupt our epoch offset.
-// Only the booting device should sync (it receives our reply and computes the
-// correct offset from our known-good data).
-static bool parseHelloSlot(const String &body) {
-  const int sep1 = body.indexOf("//");
-  if (sep1 < 0 || static_cast<unsigned int>(sep1 + 2) >= body.length()) return false;
-
-  const int sep2 = body.indexOf("//", sep1 + 2);
-  if (sep2 < 0 || static_cast<unsigned int>(sep2 + 2) >= body.length()) return false;
-
-  const String state = body.substring(sep1 + 2, sep2);
-  if (state != "S") return false;
-
-  const int sep3 = body.indexOf("//", sep2 + 2);
-  if (sep3 < 0 || static_cast<unsigned int>(sep3 + 2) >= body.length()) return false;
-
-  const uint8_t remoteSlot = static_cast<uint8_t>(body.substring(sep2 + 2, sep3).toInt()) % hopCount;
-  const int32_t remoteNetworkTime = static_cast<int32_t>(body.substring(sep3 + 2).toInt());
-  if (!hoppingSynced) {
-    applyHopSync(remoteSlot, remoteNetworkTime);
-    hoppingSynced = true;
-    lastHopSyncAt = millis();
-    return true;
+// Strict decimal fields prevent malformed or overflowing values becoming zero.
+static bool decimalField(const String &value, uint32_t &out) {
+  if (!value.length() || value.length() > 10) return false;
+  out = 0;
+  for (size_t i = 0; i < value.length(); ++i) {
+    const unsigned digit = value[i] - '0';
+    if (digit > 9 || out > (UINT32_MAX - digit) / 10) return false;
+    out = out * 10 + digit;
   }
-  // Already synced — don't let another node adjust our epoch offset.
-  return false;
+  return true;
 }
 
-void handleIncoming(const Packet &packet) {
+// Legacy HELLOs provide a name and route only. Both transports use this parser.
+static void receiveHello(const Packet &packet, uint32_t age) {
+  const String &body = packet.body;
+  const int first = body.indexOf("//");
+  const String name = body.substring(0, first < 0 ? 10 : min(first, 10));
+  updateContactSeen(packet.source, name, packet.rssi);
+  triggerStoredMessageRetry(packet.source);
+  statusLine = "heard " + name;
+  if (!ENABLE_FREQ_HOPPING || first <= 0 || first > 10) return;
+  const int second = body.indexOf("//", first + 2);
+  if (second != first + 4) return;
+  const int third = body.indexOf("//", second + 2);
+  if (third < 0) return;
+  const int fourth = body.indexOf("//", third + 2);
+  if (fourth < 0) return;
+  uint32_t slot, nt, fingerprint;
+  if (!decimalField(body.substring(second + 2, third), slot) || slot >= hopCount ||
+      !decimalField(body.substring(third + 2, fourth), nt) ||
+      !decimalField(body.substring(fourth + 2), fingerprint) ||
+      fingerprint != radioSettingsFingerprint()) return;
+  const String state = body.substring(first + 2, second);
+  if (state == "5S") applyHopSync(slot, nt, fingerprint, age);
+  if (state == "5D" && !slot && !nt) scheduleHelloReply(packet.source);
+}
+
+// All roles consume control traffic addressed to this node.
+void handleIncoming(const Packet &packet, uint32_t age) {
   updateRoute(packet.previousHop, packet.previousHop, 1);
   if (packet.source != packet.previousHop) updateRoute(packet.source, packet.previousHop, 2);
-
-  // Leaf nodes only update routes — they never relay or forward
-  if (getNodeRole() == NodeRole::Leaf) {
-    if (packet.type == PACKET_TYPE_HELLO) {
-      // Leaf still learns about neighbors via HELLOs
-      updateContactSeen(packet.source, packet.body.substring(0, min(static_cast<int>(packet.body.length()), static_cast<int>(10))), packet.rssi);
-      drawBottom();
-      return;
-    }
-    // Leaf: ignore route requests, route replies, and forwarding duties
-    if (packet.type != PACKET_TYPE_DATA && packet.type != PACKET_TYPE_FRAGMENT &&
-        packet.type != PACKET_TYPE_EMERGENCY) return;
-  }
-
+  const bool leaf = getNodeRole() == NodeRole::Leaf;
   if (packet.type == PACKET_TYPE_HELLO) {
-    statusLine = "heard " + packet.body.substring(0, min(static_cast<int>(packet.body.length()), 12));
-    aodvLine = "HELLO " + packet.body.substring(0, min(static_cast<int>(packet.body.length()), 12));
-    // Update contact list from HELLO
-    updateContactSeen(packet.source, packet.body.substring(0, min(static_cast<int>(packet.body.length()), static_cast<int>(10))), packet.rssi);
-    // HELLO means this node is directly reachable — trigger store-and-forward retries
-    triggerStoredMessageRetry(packet.source);
-#if ENABLE_FREQ_HOPPING
-    // Sync first (applyHopSync no longer retunes), so any reply transmits the
-    // correct synced network time — not the pre-sync raw millis.
-    const bool wasSynced = hoppingSynced;
-    parseHelloSlot(packet.body);
-
-    {
-      static uint32_t lastHelloReplyAt = 0;
-      const uint32_t now = millis();
-      const uint32_t age = now - lastHelloReplyAt;
-      const bool replyReady = wasSynced && age > hopIntervalMs;
-      if (replyReady) {
-        BleNode bleNode;
-        if (findBleNode(packet.source, bleNode)) {
-          queueBleHelloTo(packet.source, true);
-        }
-        // Spread replies from multiple synced peers so a joining node is less
-        // likely to hear overlapping HELLO responses.
-        const uint32_t replyWindowMs = max(static_cast<uint32_t>(100), min(static_cast<uint32_t>(1200), hopIntervalMs / 2));
-        const uint32_t nodeStaggerMs = 50 + ((localNodeId % 17) * 65);
-        const uint32_t replyDelayMs = min(replyWindowMs, nodeStaggerMs + static_cast<uint32_t>(random(0, 31)));
-        delay(replyDelayMs);
-        if (sendHelloImmediate(true, true)) {
-          lastHelloReplyAt = now;
-        }
-      }
-    }
-#endif
+    receiveHello(packet, age);
     drawBottom();
     return;
   }
-  if (packet.type == PACKET_TYPE_RREQ) { handleRouteRequest(packet); return; }
-  if (packet.type == PACKET_TYPE_RREP) { handleRouteReply(packet); return; }
+  if (packet.type == PACKET_TYPE_RREQ) {
+    if (!leaf || packet.destination == localNodeId) handleRouteRequest(packet);
+    return;
+  }
+  if (packet.type == PACKET_TYPE_RREP) {
+    if (!leaf || packet.destination == localNodeId) handleRouteReply(packet);
+    return;
+  }
 
   if (packet.type == PACKET_TYPE_ACK) {
-    noteGroupAckHeard(packet.destination, packet.messageId);
+    if (packet.body.length() && packet.body != "F1") return;
     if (packet.destination != localNodeId) {
-      if (packet.nextHop == BROADCAST_NODE) return;
-      forwardUnicast(packet);
+      if (packet.nextHop == BROADCAST_NODE) noteGroupAckHeard(packet);
+      else if (!leaf) forwardUnicast(packet);
       return;
     }
-    // Check for emergency ACK first
-    if (pending.active && packet.messageId == pending.messageId && pending.isEmergency) {
-      statusLine = "EMERGENCY delivered";
-      markMessageAcked(packet.messageId);
-      pending.active = false;
-      drawUi();
-      return;
-    }
-    if (pending.active && packet.messageId == pending.messageId) {
-      statusLine = "delivered";
-      markMessageAcked(packet.messageId);
-      // If this was from the store-and-forward queue, clear the stored slot
-      if (pending.storedSlotIndex != 0xFF && pending.storedSlotIndex < STORE_FORWARD_MAX_MESSAGES) {
-        const uint8_t slot = pending.storedSlotIndex;
-        if (storedMessages[slot].active) {
-          storedMessages[slot].active = false;
-          if (storedMessages[slot].isDirect) {
-            addDirectEntry(storedMessages[slot].destination, storedMessages[slot].destName,
-                           "sfwd delivered: " + storedMessages[slot].rawText, GREEN);
-          } else {
-            addGroupEntry("sfwd delivered: " + storedMessages[slot].rawText, GREEN);
-          }
-          persistStoredMessages();
-        }
+    if (!pending.active || !pending.attempts ||
+        packet.messageId != pending.messageId + pending.fragmentIndex ||
+        (pending.destination && pending.destination != packet.source)) return;
+    if (pending.fragmentCount && packet.body != "F1") {
+      // A legacy/part-only ACK for the last part cannot confirm delivery.
+      if (pending.fragmentIndex + 1 < pending.fragmentCount) {
+        ++pending.fragmentIndex;
+        pending.attempts = 0;
       }
-      pending.active = false;
-      drawUi();
+      return;
     }
+    if (!pending.fragmentCount && packet.body.length()) return;
+    statusLine = pending.isEmergency ? "EMERGENCY delivered" : "delivered";
+    markMessageAcked(pending.messageId);
+    finishStoredMessage(true);
+    pending.active = false;
+    drawUi();
     return;
   }
 
-  // Handle new packet types
-  if (packet.type == PACKET_TYPE_FRAGMENT) {
-    if (packet.destination != BROADCAST_NODE && packet.destination != localNodeId) { forwardUnicast(packet); return; }
-    if (packet.destination == localNodeId) sendAck(packet);
-    if (packet.destination == BROADCAST_NODE) { scheduleGroupAck(packet); queueRelay(packet); }
-    handleFragment(packet);
-    return;
-  }
-
-  if (packet.type == PACKET_TYPE_EMERGENCY) {
-    packetStats.emergencyRx++;
-    if (packet.destination != BROADCAST_NODE && packet.destination != localNodeId) { forwardUnicast(packet); return; }
-    if (packet.destination == localNodeId) sendAck(packet);
-    if (packet.destination == BROADCAST_NODE) scheduleGroupAck(packet);
-    // Emergency messages are always treated as broadcast — relay immediately with short delay
-    if (!isDuplicate(packet.source, packet.messageId)) {
-      String sender, message;
-      if (decryptPayload(packet.body, sender, message)) {
-        const String line = "*** EMERGENCY from " + sender.substring(0, 8) + " ***: " + message;
-        addGroupEntry(line, COLOR_ALERT, packet.messageId, false, false);
-        statusLine = "EMERGENCY from " + nodeIdHex(packet.source).substring(4);
-        drawUi();
-      } else {
-        packetStats.decryptFail++;
-        statusLine = "emergency decrypt failed";
+  if (packet.type == PACKET_TYPE_FRAGMENT || packet.type == PACKET_TYPE_DATA ||
+      packet.type == PACKET_TYPE_EMERGENCY) {
+    const bool emergency = packet.type == PACKET_TYPE_EMERGENCY;
+    if (packet.destination && packet.destination != localNodeId) {
+      if (!leaf || emergency) forwardUnicast(packet);
+      return;
+    }
+    bool complete = false;
+    if (packet.type == PACKET_TYPE_FRAGMENT) {
+      const Receipt result = handleFragment(packet);
+      if (result == Receipt::Rejected) return;
+      complete = result == Receipt::Complete;
+    } else {
+      String sender, text;
+      if (!decryptPayload(packet.body, sender, text)) {
+        ++packetStats.decryptFail;
+        statusLine = "message decode failed";
         drawBottom();
+        return;
+      }
+      // Only successfully decoded messages enter the duplicate history.
+      if (!isDuplicate(packet.source, packet.messageId)) {
+        const String line = emergency ? "*** EMERGENCY from " + sender.substring(0, 8) + " ***: " + text
+                                      : sender.substring(0, 12) + ": " + text;
+        if (emergency) { ++packetStats.emergencyRx; addGroupEntry(line, COLOR_ALERT); }
+        else if (!packet.destination) addGroupEntry(line, WHITE);
+        else addDirectEntry(packet.source, sender, line, MAGENTA);
+#ifdef BOARD_HELTEC_V3
+        appPrintln(line);
+#endif
+        statusLine = emergency ? "EMERGENCY received" : "message received";
+        drawUi();
       }
     }
-    // Emergency relay always forwards (even leaf nodes relay emergencies)
-    if (packet.ttl > 1) {
-      relay.active = true;
-      relay.type = PACKET_TYPE_EMERGENCY;
-      relay.source = packet.source;
-      relay.destination = BROADCAST_NODE;
-      relay.messageId = packet.messageId;
-      relay.ttl = packet.ttl - 1;
-      relay.body = packet.body;
-      relay.isEmergency = true;
-      relay.dueAt = millis() + 50;  // Very short delay for emergency relay
+    if (packet.destination) sendAck(packet, complete);
+    else {
+      scheduleGroupAck(packet, complete);
+      if (!leaf || emergency) queueRelay(packet);
     }
     return;
   }
@@ -813,29 +661,4 @@ void handleIncoming(const Packet &packet) {
     return;
   }
 
-  // Fall through: handle DATA packets
-  if (packet.type != PACKET_TYPE_DATA) return;
-
-  if (packet.destination != BROADCAST_NODE && packet.destination != localNodeId) { forwardUnicast(packet); return; }
-  if (packet.destination == localNodeId) sendAck(packet);
-
-  if (packet.destination == BROADCAST_NODE) { scheduleGroupAck(packet); queueRelay(packet); }
-
-  const bool duplicate = isDuplicate(packet.source, packet.messageId);
-  if (!duplicate) {
-    String sender, message;
-    if (decryptPayload(packet.body, sender, message)) {
-      const String line = sender.substring(0, 12) + ": " + message;
-      if (packet.destination == BROADCAST_NODE) addGroupEntry(line, WHITE);
-      else addDirectEntry(packet.source, sender, line, MAGENTA);
-#ifdef BOARD_HELTEC_V3
-      appPrintln(line);
-#endif
-      statusLine = "rx encrypted " + String(packet.rssi) + " dBm";
-    } else {
-      packetStats.decryptFail++;
-      statusLine = "decrypt failed";
-    }
-    drawUi();
-  }
 }
